@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Workspace for the x402 v2 HTTP 402 payment auth plugin:
+#   - `auth-x402`: logic rlib (linked into a busbar distribution or wrapped by the cdylib)
+#   - `auth-x402-plugin`: thin cdylib exporting `busbar_plugin` behind `--features dropped-in`
+[workspace]
+resolver = "2"
+members = [
+    "auth-x402",
+    "auth-x402-plugin",
+]
+
+[workspace.metadata.busbar]
+test-only-features = ["golden"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/GetBusbar/busbar-auth-x402"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+needless_update = "allow"
+disallowed_macros = "allow"
+disallowed_methods = "allow"
+disallowed_types = "allow"
+assigning_clones = "deny"
+cloned_instead_of_copied = "deny"
+unnecessary_to_owned = "deny"
+mutex_atomic = "deny"
+rc_buffer = "deny"
+large_stack_arrays = "deny"
+large_futures = "deny"
+
+[workspace.dependencies]
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "c811123b4fae58fefc2cc10468d08b147be9864e", version = "=1.6.0-rc.2" }
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["server", "client", "http1", "http2"] }
+serde = { version = "1", features = ["derive"] }
+tokio = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"
