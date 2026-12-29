@@ -17,7 +17,7 @@ use busbar_auth_x402::wire::{
     self, HEADER_PAYMENT_SIGNATURE, HEADER_PAYMENT_SIGNATURE_LOWER, PaymentPayload,
     PaymentRequirements, X402_VERSION,
 };
-use busbar_auth_x402::{PLUGIN, SETTINGS_SCHEMA};
+use busbar_auth_x402::{PLUGIN, SETTINGS_SCHEMA, X402Auth};
 use busbar_plugin_sdk::auth::{self, Proxy};
 use busbar_plugin_sdk::ffi::host::OpenAnswer;
 use busbar_plugin_sdk::ffi::image::Admitted;
@@ -34,7 +34,8 @@ use busbar_plugin_sdk::host_side::needs::{
 use busbar_plugin_sdk::host_side::out_bufs::BufQueues;
 use busbar_plugin_sdk::host_side::scrub::Scrub;
 use busbar_plugin_sdk::json::{self, SchemaCheck, Value};
-use busbar_plugin_sdk::records::{Records, tag as g};
+use busbar_plugin_sdk::records::{MaskRec, Records, tag as g};
+use busbar_plugin_sdk::typed::auth::{Auth, Methods};
 use busbar_plugin_sdk::types::{Pair, Str};
 
 const OUT_MAX: usize = 1 << 20;
@@ -506,14 +507,29 @@ fn describe_declares_carrier_outbound_style_and_methods() {
     assert_eq!(carriers[0].field.as_ref(), HEADER_PAYMENT_SIGNATURE_LOWER);
 
     let mut saw_outbound_style = false;
+    let mut methods_mask = None;
     for rec in Records::new(&bytes).flatten() {
         if rec.tag == auth::tag::D_OUTBOUND_STYLE && rec.text().ok() == Some("x402") {
             saw_outbound_style = true;
+        }
+        if rec.tag == g::D_METHODS {
+            methods_mask = rec.pod::<MaskRec>().ok().map(|m| m.mask);
         }
     }
     assert!(
         saw_outbound_style,
         "describe must declare D_OUTBOUND_STYLE x402"
+    );
+    assert_eq!(
+        methods_mask,
+        Some(auth::M_VERIFY_IO | auth::M_OUTBOUND | auth::M_REFRESH),
+        "describe must declare VERIFY_IO | OUTBOUND | REFRESH methods"
+    );
+    assert_eq!(
+        X402Auth::METHODS,
+        Methods::VERIFY_IO
+            .and(Methods::OUTBOUND)
+            .and(Methods::REFRESH)
     );
 }
 
@@ -543,6 +559,30 @@ fn open_refuses_invalid_v1_network_and_missing_eip712_domain() {
     })
     .expect("guard");
     assert!(matches!(res, OpenAnswer::Done(Status::REFUSED, None)));
+
+    let missing_domain = json::to_vec(&json::json!({
+        "facilitator_url": "http://127.0.0.1:4021",
+        "routes": [{
+            "path_prefix": "/paid",
+            "resource": {"url": "https://api.example/paid"},
+            "accepts": [{
+                "scheme": "exact",
+                "network": BASE_SEPOLIA,
+                "amount": "10000",
+                "asset": BASE_SEPOLIA_USDC,
+                "payTo": PAY_TO,
+                "maxTimeoutSeconds": 60,
+                "extra": {}
+            }]
+        }]
+    }))
+    .expect("json");
+    let mut buf2 = vec![0u8; OUT_MAX];
+    let res2 = guard_fixed(3, 1, &mut buf2, |lease| {
+        admitted.open::<auth::Marker>(&TEST_HOST, missing_domain, 0, lease)
+    })
+    .expect("guard");
+    assert!(matches!(res2, OpenAnswer::Done(Status::REFUSED, None)));
 }
 
 #[tokio::test]
