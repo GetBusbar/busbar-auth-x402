@@ -6,6 +6,7 @@
 use std::cmp::Ordering;
 
 use busbar_plugin_sdk::json::{self, Map, Value};
+use serde::Serialize;
 
 use crate::scheme::{
     ChallengeHeader, MatchedRequirement, ParsedCredential, PaymentFlow, PaymentScheme,
@@ -15,7 +16,7 @@ use crate::settings::RoutePolicy;
 use crate::wire::{
     self, HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE_LOWER,
     MAX_PAYMENT_REQUIRED_HEADER_BYTES, MAX_PAYMENT_SIGNATURE_HEADER_BYTES, PaymentPayload,
-    PaymentRequired, PaymentRequirements, ResourceInfo, SettleResponse, X402_VERSION,
+    PaymentRequirements, SettleResponse, X402_VERSION,
 };
 
 /// Canonical adapter identifier for x402 v2.
@@ -62,22 +63,26 @@ impl PaymentScheme for X402V2Scheme {
         route: &RoutePolicy,
         reason: Option<&str>,
     ) -> Result<ChallengeHeader, SchemeError> {
-        let mut resource = route.resource.clone();
-        if !resource_url.is_empty()
-            && (resource_url.starts_with("http://") || resource_url.starts_with("https://"))
+        let url = if !resource_url.is_empty()
+            && resource_url.len() <= 2048
+            && wire::validate_http_url(resource_url, true, true).is_ok()
         {
-            resource_url.clone_into(&mut resource.url);
-        }
-        let challenge = PaymentRequired {
+            resource_url
+        } else {
+            route.resource.url.as_str()
+        };
+        let challenge = BorrowedPaymentRequired {
             x402_version: X402_VERSION,
-            error: Some(
-                reason
-                    .unwrap_or("PAYMENT-SIGNATURE header is required")
-                    .to_owned(),
-            ),
-            resource,
-            accepts: route.accepts.clone(),
-            extensions: None,
+            error: Some(reason.unwrap_or("PAYMENT-SIGNATURE header is required")),
+            resource: BorrowedResourceInfo {
+                url,
+                description: route.resource.description.as_deref(),
+                mime_type: route.resource.mime_type.as_deref(),
+                service_name: route.resource.service_name.as_deref(),
+                tags: route.resource.tags.as_deref(),
+                icon_url: route.resource.icon_url.as_deref(),
+            },
+            accepts: &route.accepts,
         };
         let encoded = wire::encode_base64_json(&challenge).map_err(SchemeError::Internal)?;
         if encoded.len() > MAX_PAYMENT_REQUIRED_HEADER_BYTES {
@@ -92,12 +97,10 @@ impl PaymentScheme for X402V2Scheme {
     }
 
     fn parse_credential(&self, raw_header: &str) -> Result<ParsedCredential, SchemeError> {
-        let obj = wire::decode_base64_json_object(raw_header, MAX_PAYMENT_SIGNATURE_HEADER_BYTES)
+        let raw_bytes = wire::decode_base64_bytes(raw_header, MAX_PAYMENT_SIGNATURE_HEADER_BYTES)
             .map_err(SchemeError::MalformedCredential)?;
 
-        validate_payload_object(&obj)?;
-
-        let payload: PaymentPayload = json::from_value(&obj).map_err(|_| {
+        let payload: PaymentPayload = json::parse(&raw_bytes).map_err(|_| {
             SchemeError::MalformedCredential("PAYMENT-SIGNATURE does not match PaymentPayload")
         })?;
 
@@ -114,9 +117,7 @@ impl PaymentScheme for X402V2Scheme {
         wire::validate_requirements(&payload.accepted).map_err(SchemeError::MalformedCredential)?;
 
         let (payer_hint, replay_material) = extract_replay_and_payer(&payload)?;
-        let idempotency_id = extract_payment_identifier(payload.extensions.as_ref());
-        let raw_json = json::to_vec(&payload)
-            .map_err(|_| SchemeError::Internal("failed to serialize PaymentPayload"))?;
+        let idempotency_id = extract_payment_identifier(payload.extensions.as_ref())?;
 
         Ok(ParsedCredential {
             adapter: X402_SCHEME_ID,
@@ -129,7 +130,7 @@ impl PaymentScheme for X402V2Scheme {
             resource_url: payload.resource.map(|r| r.url),
             replay_material,
             idempotency_id,
-            raw_json,
+            raw_json: raw_bytes,
         })
     }
 
@@ -140,27 +141,41 @@ impl PaymentScheme for X402V2Scheme {
         canonical_resource_url: &str,
     ) -> Result<MatchedRequirement, SchemeError> {
         if let Some(ref claimed_url) = cred.resource_url
-            && !resource_urls_match(claimed_url, canonical_resource_url, &route.resource)
+            && !resource_urls_match(claimed_url, canonical_resource_url)
         {
             return Err(SchemeError::RequirementMismatch(
                 "payment resource URL does not match requested resource",
             ));
         }
+        let payload = Self::decode_payload(cred)?;
+        let mut first_non_auth: Option<MatchedRequirement> = None;
         for offer in &route.accepts {
-            if requirement_matches(cred, offer) {
-                let flow_word = offer
-                    .extra
-                    .as_ref()
-                    .and_then(|e| e.get("paymentFlow"))
-                    .and_then(Value::as_str);
-                let flow = PaymentFlow::from_wire(flow_word).ok_or(
-                    SchemeError::RequirementMismatch("unsupported paymentFlow in offer"),
-                )?;
+            if !requirement_matches(cred, &payload.accepted, offer) {
+                continue;
+            }
+            let flow_word = offer
+                .extra
+                .as_ref()
+                .and_then(|e| e.get("paymentFlow"))
+                .and_then(Value::as_str);
+            let flow = PaymentFlow::from_wire(flow_word).ok_or(
+                SchemeError::RequirementMismatch("unsupported paymentFlow in offer"),
+            )?;
+            if flow == PaymentFlow::Authorization {
                 return Ok(MatchedRequirement {
                     requirement: offer.clone(),
                     flow,
                 });
             }
+            if first_non_auth.is_none() {
+                first_non_auth = Some(MatchedRequirement {
+                    requirement: offer.clone(),
+                    flow,
+                });
+            }
+        }
+        if let Some(matched) = first_non_auth {
+            return Ok(matched);
         }
         Err(SchemeError::RequirementMismatch(
             "payment accepted terms do not match route requirements",
@@ -176,105 +191,245 @@ impl PaymentScheme for X402V2Scheme {
     }
 }
 
-fn validate_payload_object(val: &Value) -> Result<(), SchemeError> {
-    let Some(map) = val.as_object() else {
-        return Err(SchemeError::MalformedCredential(
-            "PAYMENT-SIGNATURE must decode to a JSON object",
-        ));
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BorrowedResourceInfo<'a> {
+    url: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mime_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon_url: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BorrowedPaymentRequired<'a> {
+    x402_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+    resource: BorrowedResourceInfo<'a>,
+    accepts: &'a [PaymentRequirements],
+}
+
+struct EvmPayloadDetails {
+    from_lower: Option<String>,
+    nonce_lower: Option<String>,
+    sig_lower: Option<String>,
+    signed_amount: Option<String>,
+}
+
+/// Validates EVM `payload.payload` structure and extracts any signed atomic amount.
+pub(crate) fn validate_evm_payload_and_extract_amount(
+    payload: &PaymentPayload,
+) -> Result<Option<String>, SchemeError> {
+    let parsed = parse_evm_payload(payload)?;
+    Ok(parsed.signed_amount)
+}
+
+fn parse_evm_payload(payload: &PaymentPayload) -> Result<EvmPayloadDetails, SchemeError> {
+    let auth = match payload.payload.get("authorization") {
+        Some(v) => Some(v.as_object().ok_or(SchemeError::MalformedCredential(
+            "EVM authorization must be a JSON object",
+        ))?),
+        None => None,
     };
-    let Some(ver) = map.get("x402Version") else {
-        return Err(SchemeError::MalformedCredential("missing x402Version"));
+    let permit = match payload.payload.get("permit2Authorization") {
+        Some(v) => Some(v.as_object().ok_or(SchemeError::MalformedCredential(
+            "EVM permit2Authorization must be a JSON object",
+        ))?),
+        None => None,
     };
-    if ver.is_null() || !ver.is_u64() {
+    if auth.is_some() && permit.is_some() {
         return Err(SchemeError::MalformedCredential(
-            "x402Version must be a positive integer",
+            "EVM payload must not include both authorization and permit2Authorization",
         ));
     }
-    let Some(accepted) = map.get("accepted").and_then(Value::as_object) else {
-        return Err(SchemeError::MalformedCredential(
-            "accepted must be a non-null JSON object",
-        ));
+
+    let sig_lower = match payload.payload.get("signature") {
+        Some(v) => {
+            let s = v.as_str().ok_or(SchemeError::MalformedCredential(
+                "EVM signature must be a non-empty string",
+            ))?;
+            if s.is_empty() {
+                return Err(SchemeError::MalformedCredential(
+                    "EVM signature must be a non-empty string",
+                ));
+            }
+            Some(s.to_ascii_lowercase())
+        }
+        None => None,
     };
-    for req_key in ["scheme", "network", "amount", "asset", "payTo"] {
-        let ok = accepted
-            .get(req_key)
+
+    if let Some(auth_obj) = auth {
+        let from = auth_obj
+            .get("from")
             .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if !ok {
+            .filter(|s| !s.is_empty())
+            .ok_or(SchemeError::MalformedCredential(
+                "EVM authorization.from must be a non-empty string",
+            ))?;
+        let nonce = auth_obj
+            .get("nonce")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(SchemeError::MalformedCredential(
+                "EVM authorization.nonce must be a non-empty string",
+            ))?;
+        if let Some(to_val) = auth_obj.get("to") {
+            let to = to_val.as_str().filter(|s| !s.is_empty()).ok_or(
+                SchemeError::MalformedCredential("EVM authorization.to must be a non-empty string"),
+            )?;
+            if !addresses_equal(&payload.accepted.network, to, &payload.accepted.pay_to) {
+                return Err(SchemeError::MalformedCredential(
+                    "EVM authorization.to does not match accepted.payTo",
+                ));
+            }
+        }
+        let mut signed_amount = None;
+        if let Some(val_raw) = auth_obj.get("value") {
+            let val = val_raw.as_str().ok_or(SchemeError::MalformedCredential(
+                "EVM authorization.value must be a string",
+            ))?;
+            if !wire::is_positive_atomic_amount(val)
+                || wire::cmp_atomic_amount(val, &payload.accepted.amount) == Ordering::Less
+            {
+                return Err(SchemeError::MalformedCredential(
+                    "EVM authorization.value is below accepted.amount",
+                ));
+            }
+            signed_amount = Some(val.to_owned());
+        }
+        return Ok(EvmPayloadDetails {
+            from_lower: Some(from.to_ascii_lowercase()),
+            nonce_lower: Some(nonce.to_ascii_lowercase()),
+            sig_lower,
+            signed_amount,
+        });
+    }
+
+    if let Some(permit_obj) = permit {
+        let from = permit_obj
+            .get("from")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(SchemeError::MalformedCredential(
+                "EVM permit2Authorization.from must be a non-empty string",
+            ))?;
+        let nonce = permit_obj
+            .get("nonce")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(SchemeError::MalformedCredential(
+                "EVM permit2Authorization.nonce must be a non-empty string",
+            ))?;
+        let permitted = permit_obj
+            .get("permitted")
+            .and_then(Value::as_object)
+            .ok_or(SchemeError::MalformedCredential(
+                "EVM permit2Authorization.permitted must be a JSON object",
+            ))?;
+        let token = permitted
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(SchemeError::MalformedCredential(
+                "EVM permit2Authorization.permitted.token must be a non-empty string",
+            ))?;
+        if !addresses_equal(&payload.accepted.network, token, &payload.accepted.asset) {
             return Err(SchemeError::MalformedCredential(
-                "accepted is missing a required string field",
+                "EVM permit2Authorization.permitted.token does not match accepted.asset",
             ));
         }
+        let amount = permitted.get("amount").and_then(Value::as_str).ok_or(
+            SchemeError::MalformedCredential(
+                "EVM permit2Authorization.permitted.amount must be a string",
+            ),
+        )?;
+        if !wire::is_positive_atomic_amount(amount)
+            || wire::cmp_atomic_amount(amount, &payload.accepted.amount) == Ordering::Less
+        {
+            return Err(SchemeError::MalformedCredential(
+                "EVM permit2Authorization.permitted.amount is below accepted.amount",
+            ));
+        }
+        if let Some(witness_val) = permit_obj.get("witness") {
+            let witness = witness_val
+                .as_object()
+                .ok_or(SchemeError::MalformedCredential(
+                    "EVM permit2Authorization.witness must be a JSON object",
+                ))?;
+            if let Some(to_val) = witness.get("to") {
+                let to = to_val.as_str().filter(|s| !s.is_empty()).ok_or(
+                    SchemeError::MalformedCredential(
+                        "EVM permit2Authorization.witness.to must be a non-empty string",
+                    ),
+                )?;
+                if !addresses_equal(&payload.accepted.network, to, &payload.accepted.pay_to) {
+                    return Err(SchemeError::MalformedCredential(
+                        "EVM permit2Authorization.witness.to does not match accepted.payTo",
+                    ));
+                }
+            }
+        }
+        if let Some(spender_val) = permit_obj.get("spender") {
+            let spender = spender_val
+                .as_str()
+                .ok_or(SchemeError::MalformedCredential(
+                    "EVM permit2Authorization.spender must be a non-empty string",
+                ))?;
+            if spender.is_empty() {
+                return Err(SchemeError::MalformedCredential(
+                    "EVM permit2Authorization.spender must be a non-empty string",
+                ));
+            }
+        }
+        return Ok(EvmPayloadDetails {
+            from_lower: Some(from.to_ascii_lowercase()),
+            nonce_lower: Some(nonce.to_ascii_lowercase()),
+            sig_lower,
+            signed_amount: Some(amount.to_owned()),
+        });
     }
-    let Some(inner) = map.get("payload").and_then(Value::as_object) else {
+
+    if sig_lower.is_none() {
         return Err(SchemeError::MalformedCredential(
-            "payload must be a non-null JSON object",
-        ));
-    };
-    if inner.is_empty() {
-        return Err(SchemeError::MalformedCredential(
-            "payload object must not be empty",
+            "EVM payload must include signature or authorization",
         ));
     }
-    Ok(())
+    Ok(EvmPayloadDetails {
+        from_lower: None,
+        nonce_lower: None,
+        sig_lower,
+        signed_amount: None,
+    })
 }
 
 fn extract_replay_and_payer(
     payload: &PaymentPayload,
 ) -> Result<(Option<String>, String), SchemeError> {
     if payload.accepted.network.starts_with("eip155:") {
-        let sig = payload
-            .payload
-            .get("signature")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let auth = payload
-            .payload
-            .get("authorization")
-            .and_then(Value::as_object);
-        let permit = payload
-            .payload
-            .get("permit2Authorization")
-            .and_then(Value::as_object);
-        let from = auth
-            .and_then(|a| a.get("from"))
-            .or_else(|| permit.and_then(|p| p.get("from")))
-            .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase);
-        let nonce = auth
-            .and_then(|a| a.get("nonce"))
-            .or_else(|| permit.and_then(|p| p.get("nonce")))
-            .and_then(Value::as_str);
-
-        if let Some(auth_obj) = auth {
-            if let Some(to) = auth_obj.get("to").and_then(Value::as_str)
-                && !addresses_equal(&payload.accepted.network, to, &payload.accepted.pay_to)
-            {
-                return Err(SchemeError::MalformedCredential(
-                    "EVM authorization.to does not match accepted.payTo",
-                ));
+        let evm = parse_evm_payload(payload)?;
+        let material = match (evm.from_lower.as_deref(), evm.nonce_lower.as_deref()) {
+            (Some(from), Some(nonce)) => {
+                format!("evm:n:{}:{from}:{}:{nonce}", from.len(), nonce.len())
             }
-            if let Some(val) = auth_obj.get("value").and_then(Value::as_str)
-                && (!wire::is_positive_atomic_amount(val)
-                    || wire::cmp_atomic_amount(val, &payload.accepted.amount) == Ordering::Less)
-            {
-                return Err(SchemeError::MalformedCredential(
-                    "EVM authorization.value is below accepted.amount",
-                ));
-            }
-        }
-
-        let material = match (sig, nonce) {
-            (Some(s), Some(n)) => format!("evm:{}:{s}:{n}", from.as_deref().unwrap_or("")),
-            (Some(s), None) => format!("evm:{}:{s}", from.as_deref().unwrap_or("")),
-            (None, Some(n)) => format!("evm:{}:{n}", from.as_deref().unwrap_or("")),
-            (None, None) => {
-                return Err(SchemeError::MalformedCredential(
-                    "EVM payload must include signature or authorization.nonce",
-                ));
+            _ => {
+                let sig = evm
+                    .sig_lower
+                    .as_deref()
+                    .ok_or(SchemeError::MalformedCredential(
+                        "EVM payload must include signature or authorization",
+                    ))?;
+                format!("evm:s:{}:{sig}", sig.len())
             }
         };
-        return Ok((from, material));
+        return Ok((evm.from_lower, material));
     }
 
     if payload.accepted.network.starts_with("solana:") {
@@ -282,39 +437,81 @@ fn extract_replay_and_payer(
             .payload
             .get("transaction")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                !s.is_empty()
+                    && !s
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            })
             .ok_or(SchemeError::MalformedCredential(
                 "SVM payload must include non-empty transaction",
             ))?;
-        let payer = payload
-            .payload
-            .get("payer")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        return Ok((payer, format!("svm:{tx}")));
+        return Ok((None, format!("svm:{}:{tx}", tx.len())));
     }
 
     let serialized = json::to_string(&payload.payload)
         .map_err(|_| SchemeError::MalformedCredential("cannot encode payload"))?;
-    Ok((None, format!("other:{serialized}")))
+    Ok((None, format!("other:{}:{serialized}", serialized.len())))
 }
 
-fn extract_payment_identifier(extensions: Option<&Map>) -> Option<String> {
-    let ext = extensions?.get("payment-identifier")?.as_object()?;
-    let id = ext
-        .get("info")
-        .and_then(Value::as_object)
-        .and_then(|i| i.get("id"))
-        .or_else(|| ext.get("id"))
-        .and_then(Value::as_str)?;
-    if id.is_empty() || id.len() > 256 {
-        None
-    } else {
-        Some(id.to_owned())
+fn validate_payment_id(val: &Value) -> Result<String, SchemeError> {
+    let id = val.as_str().ok_or(SchemeError::MalformedCredential(
+        "payment-identifier id must be a string",
+    ))?;
+    if id.is_empty()
+        || id.len() > 256
+        || id
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(SchemeError::MalformedCredential(
+            "payment-identifier id must be 1..=256 bytes without whitespace or control chars",
+        ));
+    }
+    Ok(id.to_owned())
+}
+
+fn extract_payment_identifier(extensions: Option<&Map>) -> Result<Option<String>, SchemeError> {
+    let Some(ext_val) = extensions.and_then(|e| e.get("payment-identifier")) else {
+        return Ok(None);
+    };
+    let ext = ext_val.as_object().ok_or(SchemeError::MalformedCredential(
+        "payment-identifier extension must be a JSON object",
+    ))?;
+    let info_id = match ext.get("info") {
+        Some(info_val) => {
+            let info = info_val
+                .as_object()
+                .ok_or(SchemeError::MalformedCredential(
+                    "payment-identifier.info must be a JSON object",
+                ))?;
+            match info.get("id") {
+                Some(id_val) => Some(validate_payment_id(id_val)?),
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let top_id = match ext.get("id") {
+        Some(id_val) => Some(validate_payment_id(id_val)?),
+        None => None,
+    };
+    match (info_id, top_id) {
+        (Some(a), Some(b)) if a != b => Err(SchemeError::MalformedCredential(
+            "conflicting payment-identifier id fields",
+        )),
+        (Some(a), _) | (None, Some(a)) => Ok(Some(a)),
+        (None, None) => Err(SchemeError::MalformedCredential(
+            "payment-identifier extension is missing id",
+        )),
     }
 }
 
-fn requirement_matches(cred: &ParsedCredential, offer: &PaymentRequirements) -> bool {
+fn requirement_matches(
+    cred: &ParsedCredential,
+    accepted: &PaymentRequirements,
+    offer: &PaymentRequirements,
+) -> bool {
     if cred.payment_scheme != offer.scheme || cred.network != offer.network {
         return false;
     }
@@ -323,6 +520,45 @@ fn requirement_matches(cred: &ParsedCredential, offer: &PaymentRequirements) -> 
     }
     if !addresses_equal(&offer.network, &cred.pay_to, &offer.pay_to) {
         return false;
+    }
+    if accepted.max_timeout_seconds > offer.max_timeout_seconds {
+        return false;
+    }
+    let offer_flow = offer
+        .extra
+        .as_ref()
+        .and_then(|e| e.get("paymentFlow"))
+        .and_then(Value::as_str)
+        .and_then(|w| PaymentFlow::from_wire(Some(w)))
+        .unwrap_or(PaymentFlow::Authorization);
+    if let Some(client_flow_word) = accepted
+        .extra
+        .as_ref()
+        .and_then(|e| e.get("paymentFlow"))
+        .and_then(Value::as_str)
+    {
+        let Some(client_flow) = PaymentFlow::from_wire(Some(client_flow_word)) else {
+            return false;
+        };
+        if client_flow != offer_flow {
+            return false;
+        }
+    }
+    for key in ["assetTransferMethod", "feePayer"] {
+        if let Some(client_val) = accepted
+            .extra
+            .as_ref()
+            .and_then(|e| e.get(key))
+            .and_then(Value::as_str)
+            && let Some(offer_val) = offer
+                .extra
+                .as_ref()
+                .and_then(|e| e.get(key))
+                .and_then(Value::as_str)
+            && client_val != offer_val
+        {
+            return false;
+        }
     }
     let ord = wire::cmp_atomic_amount(&cred.amount, &offer.amount);
     match offer.scheme.as_str() {
@@ -340,29 +576,47 @@ fn addresses_equal(network: &str, a: &str, b: &str) -> bool {
     }
 }
 
-fn resource_urls_match(
-    claimed: &str,
-    canonical_request_url: &str,
-    configured: &ResourceInfo,
-) -> bool {
-    let norm_claimed = normalize_url_path(claimed);
-    let norm_req = normalize_url_path(canonical_request_url);
-    let norm_cfg = normalize_url_path(&configured.url);
-    norm_claimed == norm_req || norm_claimed == norm_cfg
+fn resource_urls_match(claimed: &str, canonical_request_url: &str) -> bool {
+    let Some(c) = parse_http_url_parts(claimed) else {
+        return false;
+    };
+    let Some(r) = parse_http_url_parts(canonical_request_url) else {
+        return false;
+    };
+    c == r
 }
 
-fn normalize_url_path(url: &str) -> String {
-    let without_query = url.split('?').next().unwrap_or(url);
-    let path = if let Some(rest) = without_query
-        .strip_prefix("https://")
-        .or_else(|| without_query.strip_prefix("http://"))
-    {
-        match rest.find('/') {
-            Some(idx) => &rest[idx..],
-            None => "/",
-        }
+fn parse_http_url_parts(url: &str) -> Option<(&'static str, String, String)> {
+    let no_query_frag = url.split(['?', '#']).next().unwrap_or(url);
+    let (scheme, rest) = if let Some(r) = no_query_frag.strip_prefix("https://") {
+        ("https", r)
     } else {
-        without_query
+        let r = no_query_frag.strip_prefix("http://")?;
+        ("http", r)
     };
-    crate::resource::canonicalize_path(path)
+    let (raw_auth, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if raw_auth.is_empty() || raw_auth.contains('@') {
+        return None;
+    }
+    let norm_auth = normalize_authority(scheme, raw_auth);
+    let norm_path = crate::resource::canonicalize_path(raw_path);
+    Some((scheme, norm_auth, norm_path))
+}
+
+fn normalize_authority(scheme: &str, auth: &str) -> String {
+    let lower = auth.to_ascii_lowercase();
+    if scheme == "http"
+        && let Some(stripped) = lower.strip_suffix(":80")
+    {
+        return stripped.to_owned();
+    }
+    if scheme == "https"
+        && let Some(stripped) = lower.strip_suffix(":443")
+    {
+        return stripped.to_owned();
+    }
+    lower
 }

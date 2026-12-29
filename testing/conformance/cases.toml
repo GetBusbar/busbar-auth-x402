@@ -34,6 +34,7 @@ settings = { scheme = "x402", facilitator_url = "https://facilitator.example.com
 [auth.needs]
 fetch = [
   { method = "POST", url = "https://facilitator.example.com/v2/x402/verify", status = 200, body = '{"isValid":true,"payer":"0x857b06519E91e3A54538791bDbb0E22373e36b66"}' },
+  { method = "POST", url = "https://facilitator.example.com/v2/x402/settle", status = 200, body = '{"success":true,"transaction":"0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef","network":"eip155:84532","payer":"0x857b06519E91e3A54538791bDbb0E22373e36b66"}' },
 ]
 
 [[auth.cases]]

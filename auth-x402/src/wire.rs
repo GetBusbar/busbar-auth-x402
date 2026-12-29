@@ -209,11 +209,8 @@ pub fn encode_base64_json<T: Serialize>(value: &T) -> Result<String, &'static st
     Ok(codec::base64_encode(&raw))
 }
 
-/// Decodes a Base64 or Base64URL x402 HTTP header into a strict JSON object (`Value::Object`).
-///
-/// Rejects empty/blank strings, invalid Base64, malformed JSON, and any non-object JSON
-/// (`null`, `true`, `false`, numbers, strings, arrays) per conformance check R24.
-pub fn decode_base64_json_object(header: &str, max_len: usize) -> Result<Value, &'static str> {
+/// Decodes a Base64 or Base64URL x402 HTTP header into raw decoded bytes.
+pub(crate) fn decode_base64_bytes(header: &str, max_len: usize) -> Result<Vec<u8>, &'static str> {
     let trimmed = header.trim();
     if trimmed.is_empty() || trimmed.len() > max_len {
         return Err("empty or oversized payment header");
@@ -224,15 +221,63 @@ pub fn decode_base64_json_object(header: &str, max_len: usize) -> Result<Value, 
     {
         return Err("payment header contains whitespace or control characters");
     }
-    let decoded = codec::base64_decode(trimmed.as_bytes())
+    codec::base64_decode(trimmed.as_bytes())
         .or_else(|| codec::base64url_decode(trimmed.as_bytes()))
-        .ok_or("payment header is not valid base64")?;
-    let val = json::parse_value(&decoded).map_err(|_| "payment header is not valid JSON")?;
-    match val {
-        Value::Object(ref map) if !map.is_empty() => Ok(val),
-        Value::Object(_) => Err("payment header JSON object is empty"),
-        _ => Err("payment header JSON must be an object"),
+        .map(|v| v.as_slice().to_vec())
+        .ok_or("payment header is not valid base64")
+}
+
+/// Validates an HTTP(S) URL with configurable allowance for paths and query/fragment parts.
+pub(crate) fn validate_http_url(
+    url: &str,
+    allow_path: bool,
+    allow_query_fragment: bool,
+) -> Result<(), &'static str> {
+    if url.is_empty() || url.len() > 2048 {
+        return Err("URL must be 1..=2048 bytes");
     }
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err("URL must not contain control or whitespace characters");
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or("URL must use http:// or https://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err("URL must have a non-empty host and no userinfo");
+    }
+    let host_ok = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket
+            .split_once(']')
+            .is_some_and(|(inner, port_part)| {
+                !inner.is_empty()
+                    && (port_part.is_empty()
+                        || port_part.strip_prefix(':').is_some_and(|p| {
+                            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+                        }))
+            })
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => !h.is_empty() && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()),
+            None => !authority.is_empty(),
+        }
+    };
+    if !host_ok {
+        return Err("URL must have a valid host and optional numeric port");
+    }
+    let tail = &rest[authority_end..];
+    if !allow_path && !tail.is_empty() {
+        return Err("origin URL must not contain a path, query, or fragment");
+    }
+    if !allow_query_fragment && (tail.contains('?') || tail.contains('#')) {
+        return Err("URL must not contain query or fragment");
+    }
+    Ok(())
 }
 
 /// Validates a CAIP-2 network identifier: `^[-a-z0-9]{3,8}:[-_a-zA-Z0-9]{1,32}$`.
@@ -313,12 +358,7 @@ fn is_valid_solana_pubkey(s: &str) -> bool {
 
 /// Validates a `ResourceInfo` object against x402 v2 section 5.1.2 constraints.
 pub fn validate_resource_info(info: &ResourceInfo) -> Result<(), &'static str> {
-    if info.url.is_empty() || info.url.len() > 2048 {
-        return Err("resource.url must be 1..=2048 bytes");
-    }
-    if !(info.url.starts_with("http://") || info.url.starts_with("https://")) {
-        return Err("resource.url must use http:// or https://");
-    }
+    validate_http_url(&info.url, true, true)?;
     if let Some(ref name) = info.service_name
         && (name.len() > 32 || !name.bytes().all(|b| (0x20..=0x7E).contains(&b)))
     {
@@ -335,10 +375,8 @@ pub fn validate_resource_info(info: &ResourceInfo) -> Result<(), &'static str> {
             }
         }
     }
-    if let Some(ref icon) = info.icon_url
-        && (icon.len() > 2048 || !(icon.starts_with("http://") || icon.starts_with("https://")))
-    {
-        return Err("resource.iconUrl must be an http(s) URL, max 2048 chars");
+    if let Some(ref icon) = info.icon_url {
+        validate_http_url(icon, true, true)?;
     }
     Ok(())
 }
@@ -354,8 +392,8 @@ pub fn validate_requirements(req: &PaymentRequirements) -> Result<(), &'static s
     if !is_positive_atomic_amount(&req.amount) {
         return Err("amount must be a canonical positive atomic-unit integer string");
     }
-    if req.max_timeout_seconds == 0 {
-        return Err("maxTimeoutSeconds must be greater than 0");
+    if req.max_timeout_seconds == 0 || req.max_timeout_seconds > 86_400 {
+        return Err("maxTimeoutSeconds must be in 1..=86400");
     }
     if req.scheme == "exact" && req.network.starts_with("eip155:") {
         let extra = req
@@ -387,24 +425,33 @@ pub fn validate_requirements(req: &PaymentRequirements) -> Result<(), &'static s
             return Err("SVM exact extra.feePayer must be a 32-byte base58 Solana public key");
         }
     }
-    if req.scheme == "upto" && req.network.starts_with("solana:") {
-        let flow = req
-            .extra
-            .as_ref()
-            .and_then(|e| e.get("paymentFlow"))
-            .and_then(Value::as_str);
-        if flow.is_none() {
-            return Err("non-authorization payment flow must declare extra.paymentFlow");
+    let mut payment_flow: Option<&str> = None;
+    if let Some(ref extra) = req.extra {
+        if let Some(flow_val) = extra.get("paymentFlow") {
+            let flow = flow_val
+                .as_str()
+                .ok_or("extra.paymentFlow must be a string")?;
+            if !matches!(flow, "authorization" | "upfront" | "escrow") {
+                return Err("extra.paymentFlow must be authorization, upfront, or escrow");
+            }
+            payment_flow = Some(flow);
+        }
+        if let Some(method_val) = extra.get("assetTransferMethod") {
+            let method = method_val
+                .as_str()
+                .ok_or("extra.assetTransferMethod must be a non-empty string")?;
+            if method.is_empty() {
+                return Err("extra.assetTransferMethod must be a non-empty string");
+            }
         }
     }
-    if let Some(flow) = req
-        .extra
-        .as_ref()
-        .and_then(|e| e.get("paymentFlow"))
-        .and_then(Value::as_str)
-        && !matches!(flow, "authorization" | "upfront" | "escrow")
+    if req.scheme == "upto"
+        && req.network.starts_with("solana:")
+        && !matches!(payment_flow, Some("upfront" | "escrow"))
     {
-        return Err("extra.paymentFlow must be authorization, upfront, or escrow");
+        return Err(
+            "non-authorization payment flow must declare upfront or escrow in extra.paymentFlow",
+        );
     }
     Ok(())
 }

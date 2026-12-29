@@ -10,11 +10,10 @@ HTTP payment protocol as a standalone auth/payment plugin (`busbar-auth-x402`), 
 clean pluggable HTTP 402 scheme seam so adjacent HTTP 402 challenge schemes (such as RFC 7235
 Machine Payments Protocol / MPP) can plug in later without breaking configuration or ABI.
 
-This prototype lives under `plugins/busbar-auth-x402/` on draft branch `mr/proto-x402` so CI
-compiles, lints, tests, and exercises conformance without touching 1.6.0 QA, `dist/default`,
-`busbar-ci`, `busbar-release`, or any frozen ABI / RC3 core crate. When promoted post-1.6.0,
-`plugins/busbar-auth-x402/` lifts directly into its own standalone repository
-`GetBusbar/busbar-auth-x402`.
+This plugin lives in its standalone repository `GetBusbar/busbar-auth-x402` (workspace crates
+`auth-x402` and `auth-x402-plugin`) so CI compiles, lints, tests, and exercises conformance
+without touching 1.6.0 QA, `dist/default`, `busbar-ci`, `busbar-release`, or any frozen ABI / RC3
+core crate.
 
 ## 2. Protocol Scope (x402 v2)
 

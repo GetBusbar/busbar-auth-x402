@@ -3,6 +3,8 @@
 
 //! Fail-closed settings parsing and boot-time validation for `busbar-auth-x402`.
 
+use std::collections::BTreeSet;
+
 use busbar_plugin_sdk::json;
 use busbar_plugin_sdk::need::SecretHandle;
 use serde::Deserialize;
@@ -144,22 +146,40 @@ impl Settings {
         if self.scheme != "x402" {
             return Err("settings.scheme must be \"x402\" for this build");
         }
-        validate_http_url(&self.facilitator_url, "facilitator_url")?;
+        wire::validate_http_url(&self.facilitator_url, true, false)?;
         if !self.facilitator_api_prefix.is_empty() && !self.facilitator_api_prefix.starts_with('/')
         {
             return Err("facilitator_api_prefix must be empty or start with '/'");
         }
+        if self.facilitator_api_prefix.contains('?')
+            || self.facilitator_api_prefix.contains('#')
+            || self.facilitator_api_prefix.contains("..")
+            || self
+                .facilitator_api_prefix
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err("facilitator_api_prefix contains invalid path characters");
+        }
         if !(1..=86_400).contains(&self.replay_ttl_s) {
             return Err("replay_ttl_s must be in 1..=86400");
         }
+        let mut seen_prefixes = BTreeSet::new();
         for route in &self.routes {
             validate_route(route)?;
+            let canonical_prefix = crate::resource::canonicalize_path(&route.path_prefix);
+            if !seen_prefixes.insert(canonical_prefix) {
+                return Err("duplicate canonical route.path_prefix");
+            }
+        }
+        if self.cors.max_age_s > 86_400 {
+            return Err("cors.max_age_s must be in 0..=86400");
         }
         for origin in &self.cors.allowed_origins {
             if origin == "*" || origin.eq_ignore_ascii_case("null") {
                 return Err("cors.allowed_origins must not contain '*' or 'null'");
             }
-            validate_http_url(origin, "cors.allowed_origins")?;
+            wire::validate_http_url(origin, false, false)?;
         }
         if let Some(ref out) = self.outbound {
             validate_outbound(out)?;
@@ -193,21 +213,35 @@ impl Settings {
     /// Finds the most specific matching [`RoutePolicy`] for a canonical path.
     #[must_use]
     pub fn match_route(&self, canonical_path: &str) -> Option<&RoutePolicy> {
+        self.match_route_idx(canonical_path)
+            .map(|idx| &self.routes[idx])
+    }
+
+    /// Finds the index of the most specific matching [`RoutePolicy`] for a canonical path.
+    #[must_use]
+    pub(crate) fn match_route_idx(&self, canonical_path: &str) -> Option<usize> {
         self.routes
             .iter()
-            .filter(|r| path_matches_prefix(canonical_path, &r.path_prefix))
-            .max_by_key(|r| r.path_prefix.len())
+            .enumerate()
+            .filter_map(|(idx, r)| {
+                if !r.path_prefix.starts_with('/') {
+                    return None;
+                }
+                let norm = crate::resource::canonicalize_path(&r.path_prefix);
+                if path_matches_canonical_prefix(canonical_path, &norm) {
+                    Some((norm.len(), idx))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, idx)| idx)
     }
 }
 
-/// Checks whether `canonical_path` equals `prefix` or sits under `prefix/`.
+/// Checks whether `canonical_path` equals `norm_prefix` or sits under `norm_prefix/`.
 #[must_use]
-fn path_matches_prefix(canonical_path: &str, prefix: &str) -> bool {
-    let norm_prefix = if prefix.len() > 1 {
-        prefix.trim_end_matches('/')
-    } else {
-        prefix
-    };
+fn path_matches_canonical_prefix(canonical_path: &str, norm_prefix: &str) -> bool {
     if norm_prefix == "/" {
         return canonical_path.starts_with('/');
     }
@@ -219,33 +253,28 @@ fn path_matches_prefix(canonical_path: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn validate_http_url(url: &str, _field: &'static str) -> Result<(), &'static str> {
-    if url.is_empty() || url.len() > 2048 {
-        return Err("URL must be 1..=2048 bytes");
-    }
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .ok_or("URL must use http:// or https://")?;
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err("URL must have a non-empty host and no userinfo");
-    }
-    if url
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err("URL must not contain control or whitespace characters");
-    }
-    Ok(())
-}
-
 fn validate_route(route: &RoutePolicy) -> Result<(), &'static str> {
     if !route.path_prefix.starts_with('/') {
         return Err("route.path_prefix must start with '/'");
     }
-    if route.methods.is_empty() {
-        return Err("route.methods must be non-empty");
+    if route.path_prefix.contains('?')
+        || route.path_prefix.contains('#')
+        || route.path_prefix.contains("..")
+        || route
+            .path_prefix
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err("route.path_prefix contains invalid path characters");
+    }
+    if route.methods.is_empty()
+        || route.methods.iter().any(|m| {
+            m.is_empty()
+                || m.bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        })
+    {
+        return Err("route.methods must be non-empty valid HTTP methods");
     }
     wire::validate_resource_info(&route.resource)?;
     if route.accepts.is_empty() {
@@ -253,6 +282,15 @@ fn validate_route(route: &RoutePolicy) -> Result<(), &'static str> {
     }
     for req in &route.accepts {
         wire::validate_requirements(req)?;
+        if req
+            .extra
+            .as_ref()
+            .and_then(|e| e.get("paymentFlow"))
+            .and_then(json::Value::as_str)
+            == Some("escrow")
+        {
+            return Err("escrow flow is not yet supported on inbound routes");
+        }
     }
     let sample = PaymentRequired {
         x402_version: X402_VERSION,
@@ -275,9 +313,11 @@ fn validate_outbound(out: &OutboundSettings) -> Result<(), &'static str> {
         return Err("outbound.max_amount_per_request must be a positive atomic integer string");
     }
     if let Some(ref max) = out.max_session_spend
-        && !wire::is_positive_atomic_amount(max)
+        && (!wire::is_positive_atomic_amount(max) || max.parse::<u128>().is_err())
     {
-        return Err("outbound.max_session_spend must be a positive atomic integer string");
+        return Err(
+            "outbound.max_session_spend must be a positive atomic integer string fitting in u128",
+        );
     }
     for net in &out.allowed_networks {
         if !wire::is_valid_caip2(net) {
