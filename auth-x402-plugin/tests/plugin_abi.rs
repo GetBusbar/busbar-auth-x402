@@ -164,6 +164,7 @@ enum FetchScenario {
     VerifyMismatchPayer,
     VerifyColonPayer,
     VerifyInvalid,
+    VerifyOkSolana,
     SettleOk,
     SettlePending,
     Facilitator500,
@@ -351,6 +352,24 @@ impl Needs for FakeNeeds {
             ),
             FetchScenario::VerifyInvalid => {
                 (200, br#"{"isValid":false,"invalidReason":"insufficient_funds"}"#)
+            }
+            FetchScenario::VerifyOkSolana => {
+                if n.url.ends_with("/v2/x402/verify") {
+                    (
+                        200,
+                        br#"{"isValid":true,"payer":"9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"}"#,
+                    )
+                } else {
+                    assert!(
+                        n.url.ends_with("/v2/x402/settle"),
+                        "expected /verify or /settle, got {}",
+                        n.url
+                    );
+                    (
+                        200,
+                        br#"{"success":true,"transaction":"5j7s6NiJS3JAkvgkoc18WVAsiSaci2pxB2A6ueCJP4tprA2TFg9wSyTLeYouxPBJEMzJinENTkpA52YStRW5Dia7","network":"solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp","payer":"9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"}"#,
+                    )
+                }
             }
             FetchScenario::SettleOk => {
                 assert!(n.url.ends_with("/v2/x402/settle"), "expected /settle, got {}", n.url);
@@ -636,10 +655,18 @@ fn describe_declares_carrier_outbound_style_and_methods() {
     assert_eq!(carriers[0].field.as_ref(), HEADER_PAYMENT_SIGNATURE_LOWER);
 
     let mut saw_outbound_style = false;
+    let mut saw_style_flags = false;
     let mut methods_mask = None;
     for rec in Records::new(&bytes).flatten() {
         if rec.tag == auth::tag::D_OUTBOUND_STYLE && rec.text().ok() == Some("x402") {
             saw_outbound_style = true;
+        }
+        if rec.tag == auth::tag::D_STYLE_FLAGS
+            && let Some((flag_bytes, name)) = rec.body.split_first_chunk::<8>()
+            && u64::from_le_bytes(*flag_bytes) == auth::STYLE_PER_REQUEST
+            && name == b"x402"
+        {
+            saw_style_flags = true;
         }
         if rec.tag == g::D_METHODS {
             methods_mask = rec.pod::<MaskRec>().ok().map(|m| m.mask);
@@ -648,6 +675,10 @@ fn describe_declares_carrier_outbound_style_and_methods() {
     assert!(
         saw_outbound_style,
         "describe must declare D_OUTBOUND_STYLE x402"
+    );
+    assert!(
+        saw_style_flags,
+        "describe must declare D_STYLE_FLAGS Style::PER_REQUEST for x402"
     );
     assert_eq!(
         methods_mask,
@@ -750,6 +781,7 @@ async fn verify_io_authorization_and_upfront_and_refresh_and_outbound() {
     let decoded = acodec::decode_verify_ok(ans_view.records()).expect("decode verify ok");
     match decoded {
         acodec::VerifyRead::Identity(id) => {
+            assert_eq!(id.cache_s, Some(0), "verify_io must emit cache_s(0)");
             assert!(id.replay.is_some(), "must emit atomic REPLAY claim");
             let mut subj = None;
             let mut stripped = false;
@@ -857,6 +889,11 @@ async fn verify_io_authorization_and_upfront_and_refresh_and_outbound() {
     let decoded_up = acodec::decode_verify_ok(up_view.records()).expect("decode upfront");
     match decoded_up {
         acodec::VerifyRead::Identity(id) => {
+            assert_eq!(
+                id.cache_s,
+                Some(0),
+                "upfront verify_io must emit cache_s(0)"
+            );
             let has_tx = Records::new(id.recs.as_slice()).flatten().any(|rec| {
                 rec.tag == g::ID_CLAIM
                     && matches!(rec.pair(), Ok(("x402.transaction", b"0xabcdef1234567890")))
@@ -930,6 +967,16 @@ async fn verify_io_authorization_and_upfront_and_refresh_and_outbound() {
     let out_view = out_ans.answer();
     assert_eq!(out_view.status, Status::OK);
     let parsed_out = acodec::decode_outbound(out_view.records(), false).expect("decode outbound");
+    assert_eq!(parsed_out.cache_s, 0, "outbound must report cache_s == 0");
+    assert!(
+        out_view.records().flatten().any(|rec| {
+            rec.tag == g::FACT
+                && rec
+                    .pod::<busbar_plugin_sdk::records::FactRec>()
+                    .is_ok_and(|f| f.key == auth::F_CACHE_S && f.value == 0)
+        }),
+        "outbound must explicitly emit F_CACHE_S = 0"
+    );
     assert!(
         parsed_out
             .headers
@@ -1476,6 +1523,16 @@ async fn outbound_rejects_solana_and_unsigned_evm_and_canonicalizes_header() {
     let view = ans_canon.answer();
     assert_eq!(view.status, Status::OK);
     let parsed_out = acodec::decode_outbound(view.records(), false).expect("decode outbound");
+    assert_eq!(parsed_out.cache_s, 0, "outbound must report cache_s == 0");
+    assert!(
+        view.records().flatten().any(|rec| {
+            rec.tag == g::FACT
+                && rec
+                    .pod::<busbar_plugin_sdk::records::FactRec>()
+                    .is_ok_and(|f| f.key == auth::F_CACHE_S && f.value == 0)
+        }),
+        "outbound must explicitly emit F_CACHE_S = 0"
+    );
     let (_, emitted) = parsed_out
         .headers
         .iter()
@@ -2059,4 +2116,149 @@ fn r3_cov_open_refuses_inbound_escrow() {
     })
     .expect("guard");
     assert!(matches!(res, OpenAnswer::Done(Status::REFUSED, None)));
+}
+
+#[tokio::test]
+async fn r4_test5_verify_io_pre_settle_failure_releases_replay_claim() {
+    let proxy = open_proxy(valid_config_json(None), 31);
+    for (nonce, scenario, expected_status) in [
+        ("0xrelinv", FetchScenario::VerifyInvalid, Status::REFUSED),
+        ("0xrel500", FetchScenario::Facilitator500, Status::FAILED),
+    ] {
+        let sig = signed_payment_header_with("10000", "10000", nonce, PAYER, None);
+        let hdr = [Pair {
+            name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+            value: busbar_plugin_sdk::types::Bytes::new(sig.as_bytes()),
+        }];
+        let auth_in = acodec::AuthIn {
+            method: "GET",
+            path: "/paid",
+            query: "",
+            authority: "api.example",
+            headers: &hdr,
+            peer: "127.0.0.1",
+            tls_peer_cert: &[],
+            body: &[],
+            now_s: 1_800_000_000,
+        };
+        let mut buf1 = BufQueues::global().acquire(OUT_MAX);
+        acodec::encode_verify_io(&mut buf1, &auth_in, None).expect("encode");
+        let needs1 = FakeNeeds::new(scenario);
+        let mut drv1 = Driver::new(&needs1, make_caller(31));
+        let ans1 = proxy.verify_io(&mut drv1, buf1).await.expect("verify_io");
+        assert_eq!(ans1.answer().status, expected_status);
+        assert_eq!(needs1.fetches.load(Ordering::SeqCst), 1);
+
+        let mut buf2 = BufQueues::global().acquire(OUT_MAX);
+        acodec::encode_verify_io(&mut buf2, &auth_in, None).expect("encode retry");
+        let needs2 = FakeNeeds::new(FetchScenario::VerifyOk);
+        let mut drv2 = Driver::new(&needs2, make_caller(31));
+        let ans2 = proxy
+            .verify_io(&mut drv2, buf2)
+            .await
+            .expect("verify_io retry");
+        assert_eq!(ans2.answer().status, Status::OK);
+        assert_eq!(needs2.fetches.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn r4_test6_verify_io_solana_preserves_base58_payer_case() {
+    let svm_network = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+    let svm_fp = "11111111111111111111111111111111";
+    let wsol_mint = "So11111111111111111111111111111111111111112";
+    let cfg = json::to_vec(&json::json!({
+        "scheme": "x402",
+        "facilitator_url": "http://127.0.0.1:4021",
+        "facilitator_api_prefix": "/v2/x402",
+        "replay_ttl_s": 300,
+        "routes": [{
+            "path_prefix": "/paid",
+            "methods": ["GET"],
+            "resource": { "url": "https://api.example/paid" },
+            "accepts": [{
+                "scheme": "exact",
+                "network": svm_network,
+                "amount": "10000",
+                "asset": wsol_mint,
+                "payTo": svm_fp,
+                "maxTimeoutSeconds": 60,
+                "extra": { "feePayer": svm_fp }
+            }]
+        }]
+    }))
+    .expect("cfg");
+    let proxy = open_proxy(cfg, 32);
+
+    let mut raw_tx = vec![1u8];
+    raw_tx.extend_from_slice(&[0x00; 64]);
+    raw_tx.extend_from_slice(&[1, 0, 1, 2]);
+    raw_tx.extend_from_slice(&[0x11; 32]);
+    raw_tx.extend_from_slice(&[0x22; 32]);
+    raw_tx.extend_from_slice(&[0x33; 32]);
+    raw_tx.extend_from_slice(&[1, 1, 1, 0, 4, 1, 2, 3, 4]);
+
+    let mut extra = json::Map::new();
+    extra.insert("feePayer".to_owned(), Value::String(svm_fp.to_owned()));
+    let mut payload_map = json::Map::new();
+    payload_map.insert(
+        "transaction".to_owned(),
+        Value::String(busbar_plugin_sdk::codec::base64_encode(&raw_tx)),
+    );
+    let sig = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: PaymentRequirements {
+            scheme: "exact".to_owned(),
+            network: svm_network.to_owned(),
+            amount: "10000".to_owned(),
+            asset: wsol_mint.to_owned(),
+            pay_to: svm_fp.to_owned(),
+            max_timeout_seconds: 60,
+            extra: Some(extra),
+        },
+        payload: payload_map,
+        extensions: None,
+    })
+    .expect("encode");
+
+    let hdr = [Pair {
+        name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+        value: busbar_plugin_sdk::types::Bytes::new(sig.as_bytes()),
+    }];
+    let auth_in = acodec::AuthIn {
+        method: "GET",
+        path: "/paid",
+        query: "",
+        authority: "api.example",
+        headers: &hdr,
+        peer: "127.0.0.1",
+        tls_peer_cert: &[],
+        body: &[],
+        now_s: 1_800_000_000,
+    };
+    let mut buf = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_verify_io(&mut buf, &auth_in, None).expect("encode");
+    let needs = FakeNeeds::new(FetchScenario::VerifyOkSolana);
+    let mut drv = Driver::new(&needs, make_caller(32));
+    let ans = proxy.verify_io(&mut drv, buf).await.expect("verify_io");
+    let view = ans.answer();
+    assert_eq!(view.status, Status::OK);
+    assert_eq!(needs.fetches.load(Ordering::SeqCst), 2);
+    match acodec::decode_verify_ok(view.records()).expect("decode") {
+        acodec::VerifyRead::Identity(id) => {
+            assert_eq!(id.cache_s, Some(0));
+            let subj = Records::new(id.recs.as_slice())
+                .flatten()
+                .find(|r| r.tag == g::ID_SUBJECT)
+                .and_then(|r| r.text().ok().map(str::to_owned));
+            assert_eq!(
+                subj.as_deref(),
+                Some(
+                    "x402:solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"
+                )
+            );
+        }
+        other => panic!("expected Identity, got {other:?}"),
+    }
 }

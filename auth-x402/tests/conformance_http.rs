@@ -2590,6 +2590,103 @@ async fn r2_c3_settle_amount_and_payer_mismatch_and_replay_retry_semantics() {
         .await;
     assert_eq!(p2.status, 402);
     assert_eq!(vc_pend.load(Ordering::SeqCst), 1);
+
+    // TEST-8: SettleReject (success: false, empty transaction) releases for retry;
+    // success: false with non-empty transaction stays blocked as pending.
+    let fac_rej = MockFacilitator::new(FaultMode::SettleReject);
+    let vc_rej = Arc::clone(&fac_rej.verify_calls);
+    let srv_rej = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        fac_rej,
+        MemoryReplayStore::new(),
+    );
+    let rej_req = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/paid".to_owned(),
+        authority: "127.0.0.1:4020".to_owned(),
+        headers: vec![(
+            HEADER_PAYMENT_SIGNATURE.to_owned(),
+            signed_header(PAYER_A, "0xsetrej1", "0xsig", "10000", None, None),
+        )],
+    };
+    let r1 = srv_rej
+        .handle(&rej_req, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        })
+        .await;
+    assert_eq!(r1.status, 402);
+    let r2 = srv_rej
+        .handle(&rej_req, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        })
+        .await;
+    assert_eq!(r2.status, 402);
+    assert_eq!(
+        vc_rej.load(Ordering::SeqCst),
+        2,
+        "SettleReject with empty transaction must release claim for retry"
+    );
+
+    let vc_bcast = Arc::new(AtomicUsize::new(0));
+    let srv_bcast = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        ConfigurableFacilitator {
+            verify_mode: Ok(VerifyResponse {
+                is_valid: true,
+                invalid_reason: None,
+                invalid_message: None,
+                payer: Some(PAYER_A.to_owned()),
+                extensions: None,
+                extra: None,
+            }),
+            settle_mode: Ok(SettleResponse {
+                success: false,
+                error_reason: Some("transaction_failed".to_owned()),
+                error_message: None,
+                payer: Some(PAYER_A.to_owned()),
+                transaction: TX_HASH.to_owned(),
+                network: BASE_SEPOLIA.to_owned(),
+                amount: None,
+                extensions: None,
+            }),
+            verify_calls: Arc::clone(&vc_bcast),
+        },
+        MemoryReplayStore::new(),
+    );
+    let bcast_req = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/paid".to_owned(),
+        authority: "127.0.0.1:4020".to_owned(),
+        headers: vec![(
+            HEADER_PAYMENT_SIGNATURE.to_owned(),
+            signed_header(PAYER_A, "0xbcast1", "0xsig", "10000", None, None),
+        )],
+    };
+    let b1 = srv_bcast
+        .handle(&bcast_req, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        })
+        .await;
+    assert_eq!(b1.status, 402);
+    let b2 = srv_bcast
+        .handle(&bcast_req, |_| async {
+            unreachable!("broadcast failure with non-empty transaction must stay pending")
+        })
+        .await;
+    assert_eq!(b2.status, 402);
+    assert_eq!(vc_bcast.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -3997,4 +4094,739 @@ fn r4_red_res2_commit_pair_bills_shared_receipt_arc_once() {
         store.get_committed("s:1499").is_some(),
         "secondary receipt must remain cached when shared Arc fits once"
     );
+}
+
+#[tokio::test]
+async fn r4_test2_verify_payer_mismatch_and_invalid_chars_abort_before_handler() {
+    struct FixedVerifyFacilitator {
+        payer: &'static str,
+        verify_calls: Arc<AtomicUsize>,
+        settle_calls: Arc<AtomicUsize>,
+    }
+
+    impl FacilitatorClient for FixedVerifyFacilitator {
+        async fn verify(
+            &self,
+            _req: FacilitatorRequest,
+        ) -> Result<VerifyResponse, FacilitatorError> {
+            self.verify_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(VerifyResponse {
+                is_valid: true,
+                invalid_reason: None,
+                invalid_message: None,
+                payer: Some(self.payer.to_owned()),
+                extensions: None,
+                extra: None,
+            })
+        }
+
+        async fn settle(
+            &self,
+            req: FacilitatorRequest,
+        ) -> Result<SettleResponse, FacilitatorError> {
+            self.settle_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SettleResponse {
+                success: true,
+                error_reason: None,
+                error_message: None,
+                payer: Some(PAYER_A.to_owned()),
+                transaction: TX_HASH.to_owned(),
+                network: req.payment_requirements.network,
+                amount: Some(req.payment_requirements.amount),
+                extensions: None,
+            })
+        }
+    }
+
+    for (nonce, bad_payer, label) in [
+        ("0xvpmis", PAYER_B, "mismatched verify.payer"),
+        ("0xvpbad", "bad:payer", "colon in verify.payer"),
+    ] {
+        let vc = Arc::new(AtomicUsize::new(0));
+        let sc = Arc::new(AtomicUsize::new(0));
+        let handler_ran = Arc::new(AtomicUsize::new(0));
+        let srv = ResourceServer::new_x402(
+            settings_with_routes(default_routes()),
+            FixedVerifyFacilitator {
+                payer: bad_payer,
+                verify_calls: Arc::clone(&vc),
+                settle_calls: Arc::clone(&sc),
+            },
+            MemoryReplayStore::new(),
+        );
+        let req = HttpRequest {
+            method: "GET".to_owned(),
+            path: "/paid".to_owned(),
+            authority: "127.0.0.1:4020".to_owned(),
+            headers: vec![(
+                HEADER_PAYMENT_SIGNATURE.to_owned(),
+                signed_header(PAYER_A, nonce, "0xsig", "10000", None, None),
+            )],
+        };
+        for attempt in 1..=2 {
+            let hr = Arc::clone(&handler_ran);
+            let resp = srv
+                .handle(&req, |_| async move {
+                    hr.fetch_add(1, Ordering::SeqCst);
+                    HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: b"ok".to_vec(),
+                    }
+                })
+                .await;
+            assert_eq!(
+                resp.status, 402,
+                "{label} attempt {attempt} must return 402"
+            );
+        }
+        assert_eq!(
+            handler_ran.load(Ordering::SeqCst),
+            0,
+            "{label} must never invoke handler"
+        );
+        assert_eq!(
+            sc.load(Ordering::SeqCst),
+            0,
+            "{label} must never invoke settle"
+        );
+        assert_eq!(
+            vc.load(Ordering::SeqCst),
+            2,
+            "{label} must release replay claim for retry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r4_test3_route_prefix_longest_match_and_segment_boundary_isolation() {
+    let make_route = |prefix: &str, amount: &str| RoutePolicy {
+        path_prefix: prefix.to_owned(),
+        methods: vec!["GET".to_owned()],
+        resource: ResourceInfo {
+            url: format!("http://127.0.0.1:4020{prefix}"),
+            description: None,
+            mime_type: None,
+            service_name: None,
+            tags: None,
+            icon_url: None,
+        },
+        accepts: vec![evm_offer(amount, None)],
+    };
+
+    let single_srv = ResourceServer::new_x402(
+        settings_with_routes(vec![make_route("/paid", "10000")]),
+        MockFacilitator::new(FaultMode::Normal),
+        MemoryReplayStore::new(),
+    );
+    for sibling in ["/paid2", "/paid-public"] {
+        let resp = single_srv
+            .handle(
+                &HttpRequest {
+                    method: "GET".to_owned(),
+                    path: sibling.to_owned(),
+                    authority: "127.0.0.1:4020".to_owned(),
+                    headers: vec![],
+                },
+                |_| async { unreachable!("sibling path must not invoke handler") },
+            )
+            .await;
+        assert_eq!(resp.status, 404, "{sibling} must not match /paid");
+    }
+
+    let overlap_srv = ResourceServer::new_x402(
+        settings_with_routes(vec![
+            make_route("/paid", "10000"),
+            make_route("/paid/premium", "50000"),
+        ]),
+        MockFacilitator::new(FaultMode::Normal),
+        MemoryReplayStore::new(),
+    );
+    for (path, expected_amount) in [
+        ("/paid", "10000"),
+        ("/paid/other", "10000"),
+        ("/paid/premium", "50000"),
+        ("/paid/premium/item", "50000"),
+    ] {
+        let resp = overlap_srv
+            .handle(
+                &HttpRequest {
+                    method: "GET".to_owned(),
+                    path: path.to_owned(),
+                    authority: "127.0.0.1:4020".to_owned(),
+                    headers: vec![],
+                },
+                |_| async { unreachable!("unpaid path must not invoke handler") },
+            )
+            .await;
+        assert_eq!(resp.status, 402);
+        let challenge = decode_required_header(&resp);
+        assert_eq!(
+            challenge.accepts[0].amount, expected_amount,
+            "{path} must enforce {expected_amount}"
+        );
+    }
+
+    let root_srv = ResourceServer::new_x402(
+        settings_with_routes(vec![make_route("/", "10000")]),
+        MockFacilitator::new(FaultMode::Normal),
+        MemoryReplayStore::new(),
+    );
+    let root_resp = root_srv
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/anything/nested".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![],
+            },
+            |_| async { unreachable!("unpaid path under / must not invoke handler") },
+        )
+        .await;
+    assert_eq!(root_resp.status, 402);
+    assert_eq!(
+        decode_required_header(&root_resp).accepts[0].amount,
+        "10000"
+    );
+}
+
+#[tokio::test]
+async fn r4_test4_cors_disallowed_origin_and_settings_validation() {
+    let srv = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        MockFacilitator::new(FaultMode::Normal),
+        MemoryReplayStore::new(),
+    );
+
+    let preflight = srv
+        .handle(
+            &HttpRequest {
+                method: "OPTIONS".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![("Origin".to_owned(), "https://evil.example".to_owned())],
+            },
+            |_| async { unreachable!("preflight must not call handler") },
+        )
+        .await;
+    assert_eq!(preflight.status, 204);
+    assert!(preflight.header("access-control-allow-origin").is_none());
+
+    let unpaid = srv
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![("Origin".to_owned(), "https://evil.example".to_owned())],
+            },
+            |_| async { unreachable!("unpaid request must not call handler") },
+        )
+        .await;
+    assert_eq!(unpaid.status, 402);
+    assert!(unpaid.header("access-control-allow-origin").is_none());
+
+    let paid = srv
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![
+                    ("Origin".to_owned(), "https://evil.example".to_owned()),
+                    (
+                        HEADER_PAYMENT_SIGNATURE.to_owned(),
+                        signed_header(PAYER_A, "0xcorsbad1", "0xsig", "10000", None, None),
+                    ),
+                ],
+            },
+            |_| async {
+                HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"ok".to_vec(),
+                }
+            },
+        )
+        .await;
+    assert_eq!(paid.status, 200);
+    assert!(paid.header("access-control-allow-origin").is_none());
+
+    for bad_origin in ["*", "null", "https://app.example/path"] {
+        let mut s = settings_with_routes(default_routes());
+        s.cors.allowed_origins = vec![bad_origin.to_owned()];
+        assert!(
+            s.validate().is_err(),
+            "cors origin {bad_origin:?} must be rejected"
+        );
+    }
+
+    let mut bad_age = settings_with_routes(default_routes());
+    bad_age.cors.max_age_s = 86_401;
+    assert!(bad_age.validate().is_err());
+
+    let mut ok_age = settings_with_routes(default_routes());
+    ok_age.cors.max_age_s = 86_400;
+    assert!(ok_age.validate().is_ok());
+}
+
+#[tokio::test]
+async fn r4_test7_claim_guard_secondary_payment_id_release_pending_and_drop() {
+    // 1. VerifyReject releases secondary payment-identifier.
+    let replay_vr = Arc::new(MemoryReplayStore::new());
+    let srv_vr = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        MockFacilitator::new(FaultMode::VerifyReject),
+        SharedReplay(Arc::clone(&replay_vr)),
+    );
+    let vr_req = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/paid".to_owned(),
+        authority: "127.0.0.1:4020".to_owned(),
+        headers: vec![(
+            HEADER_PAYMENT_SIGNATURE.to_owned(),
+            signed_header(
+                PAYER_A,
+                "0xpidvr1",
+                "0xsig",
+                "10000",
+                None,
+                Some("pid-rel-1"),
+            ),
+        )],
+    };
+    let vr_resp = srv_vr
+        .handle(&vr_req, |_| async { unreachable!("verify failed") })
+        .await;
+    assert_eq!(vr_resp.status, 402);
+
+    let srv_vr_ok = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        MockFacilitator::new(FaultMode::Normal),
+        SharedReplay(Arc::clone(&replay_vr)),
+    );
+    let vr_retry = HttpRequest {
+        headers: vec![(
+            HEADER_PAYMENT_SIGNATURE.to_owned(),
+            signed_header(
+                PAYER_A,
+                "0xpidvr2",
+                "0xsig",
+                "10000",
+                None,
+                Some("pid-rel-1"),
+            ),
+        )],
+        ..vr_req
+    };
+    let vr_ok = srv_vr_ok
+        .handle(&vr_retry, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        })
+        .await;
+    assert_eq!(vr_ok.status, 200);
+
+    // 2. Handler 500 releases secondary payment-identifier.
+    let replay_500 = Arc::new(MemoryReplayStore::new());
+    let srv_500 = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        MockFacilitator::new(FaultMode::Normal),
+        SharedReplay(Arc::clone(&replay_500)),
+    );
+    let h500_req = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/paid".to_owned(),
+        authority: "127.0.0.1:4020".to_owned(),
+        headers: vec![(
+            HEADER_PAYMENT_SIGNATURE.to_owned(),
+            signed_header(
+                PAYER_A,
+                "0xpid500a",
+                "0xsig",
+                "10000",
+                None,
+                Some("pid-rel-500"),
+            ),
+        )],
+    };
+    let h500_resp = srv_500
+        .handle(&h500_req, |_| async {
+            HttpResponse {
+                status: 500,
+                headers: vec![],
+                body: b"err".to_vec(),
+            }
+        })
+        .await;
+    assert_eq!(h500_resp.status, 500);
+    let h500_retry = HttpRequest {
+        headers: vec![(
+            HEADER_PAYMENT_SIGNATURE.to_owned(),
+            signed_header(
+                PAYER_A,
+                "0xpid500b",
+                "0xsig",
+                "10000",
+                None,
+                Some("pid-rel-500"),
+            ),
+        )],
+        ..h500_req
+    };
+    let h500_ok = srv_500
+        .handle(&h500_retry, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        })
+        .await;
+    assert_eq!(h500_ok.status, 200);
+
+    // 3. SettleTimeout marks secondary payment-identifier as TTL-bounded Pending (not InFlight).
+    let replay_to = Arc::new(MemoryReplayStore::with_limits(1, 100));
+    let srv_to = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        MockFacilitator::new(FaultMode::SettleTimeout),
+        SharedReplay(Arc::clone(&replay_to)),
+    );
+    let to_req = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/paid".to_owned(),
+        authority: "127.0.0.1:4020".to_owned(),
+        headers: vec![(
+            HEADER_PAYMENT_SIGNATURE.to_owned(),
+            signed_header(
+                PAYER_A,
+                "0xpidto1",
+                "0xsig",
+                "10000",
+                None,
+                Some("pid-to-1"),
+            ),
+        )],
+    };
+    let to_resp = srv_to
+        .handle(&to_req, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        })
+        .await;
+    assert_eq!(to_resp.status, 503);
+
+    let fac_to_ok = MockFacilitator::new(FaultMode::Normal);
+    let vc_to_ok = Arc::clone(&fac_to_ok.verify_calls);
+    let srv_to_ok = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        fac_to_ok,
+        SharedReplay(Arc::clone(&replay_to)),
+    );
+    let to_retry = HttpRequest {
+        headers: vec![(
+            HEADER_PAYMENT_SIGNATURE.to_owned(),
+            signed_header(
+                PAYER_A,
+                "0xpidto2",
+                "0xsig",
+                "10000",
+                None,
+                Some("pid-to-1"),
+            ),
+        )],
+        ..to_req
+    };
+    let to_blocked = srv_to_ok
+        .handle(&to_retry, |_| async {
+            unreachable!("pending payment-identifier must block different nonce")
+        })
+        .await;
+    assert_eq!(to_blocked.status, 402);
+    assert_eq!(vc_to_ok.load(Ordering::SeqCst), 0);
+
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let to_after_ttl = srv_to_ok
+        .handle(&to_retry, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        })
+        .await;
+    assert_eq!(
+        to_after_ttl.status, 200,
+        "secondary payment-identifier must expire with TTL instead of leaking InFlight"
+    );
+
+    // 4. Dropped settle future marks secondary payment-identifier as TTL-bounded Pending.
+    struct PauseSettleFacilitator {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    impl FacilitatorClient for PauseSettleFacilitator {
+        async fn verify(
+            &self,
+            _req: FacilitatorRequest,
+        ) -> Result<VerifyResponse, FacilitatorError> {
+            Ok(VerifyResponse {
+                is_valid: true,
+                invalid_reason: None,
+                invalid_message: None,
+                payer: Some(PAYER_A.to_owned()),
+                extensions: None,
+                extra: None,
+            })
+        }
+
+        async fn settle(
+            &self,
+            _req: FacilitatorRequest,
+        ) -> Result<SettleResponse, FacilitatorError> {
+            self.started.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!("pending never resolves")
+        }
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let replay_drop = Arc::new(MemoryReplayStore::with_limits(1, 100));
+    let srv_drop = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        PauseSettleFacilitator {
+            started: Arc::clone(&started),
+        },
+        SharedReplay(Arc::clone(&replay_drop)),
+    );
+    let drop_req = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/paid".to_owned(),
+        authority: "127.0.0.1:4020".to_owned(),
+        headers: vec![(
+            HEADER_PAYMENT_SIGNATURE.to_owned(),
+            signed_header(
+                PAYER_A,
+                "0xpiddrop1",
+                "0xsig",
+                "10000",
+                None,
+                Some("pid-drop-1"),
+            ),
+        )],
+    };
+    tokio::select! {
+        _ = srv_drop.handle(&drop_req, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        }) => panic!("settle future should stay pending"),
+        _ = started.notified() => {}
+    }
+
+    let fac_drop_ok = MockFacilitator::new(FaultMode::Normal);
+    let vc_drop_ok = Arc::clone(&fac_drop_ok.verify_calls);
+    let srv_drop_ok = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        fac_drop_ok,
+        SharedReplay(Arc::clone(&replay_drop)),
+    );
+    let drop_retry = HttpRequest {
+        headers: vec![(
+            HEADER_PAYMENT_SIGNATURE.to_owned(),
+            signed_header(
+                PAYER_A,
+                "0xpiddrop2",
+                "0xsig",
+                "10000",
+                None,
+                Some("pid-drop-1"),
+            ),
+        )],
+        ..drop_req
+    };
+    let drop_blocked = srv_drop_ok
+        .handle(&drop_retry, |_| async {
+            unreachable!("dropped settle payment-identifier must block different nonce")
+        })
+        .await;
+    assert_eq!(drop_blocked.status, 402);
+    assert_eq!(vc_drop_ok.load(Ordering::SeqCst), 0);
+
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let drop_after_ttl = srv_drop_ok
+        .handle(&drop_retry, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        })
+        .await;
+    assert_eq!(
+        drop_after_ttl.status, 200,
+        "dropped settle payment-identifier must expire with TTL instead of leaking InFlight"
+    );
+}
+
+#[test]
+fn r4_test9_solana_v0_and_malformed_header_and_compact_u16_vectors() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let scheme = X402V2Scheme::new();
+    let svm_network = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+    let svm_fp = "11111111111111111111111111111111";
+    let make_svm_hdr = |tx: &[u8]| {
+        let mut extra = json::Map::new();
+        extra.insert("feePayer".to_owned(), Value::String(svm_fp.to_owned()));
+        let mut payload = json::Map::new();
+        payload.insert(
+            "transaction".to_owned(),
+            Value::String(codec::base64_encode(tx)),
+        );
+        wire::encode_base64_json(&PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: None,
+            accepted: PaymentRequirements {
+                scheme: "exact".to_owned(),
+                network: svm_network.to_owned(),
+                amount: "10000".to_owned(),
+                asset: svm_fp.to_owned(),
+                pay_to: svm_fp.to_owned(),
+                max_timeout_seconds: 60,
+                extra: Some(extra),
+            },
+            payload,
+            extensions: None,
+        })
+        .expect("encode")
+    };
+
+    let make_v0_tx = |sig0_byte: u8, with_lut: bool| {
+        let mut tx = vec![1u8];
+        tx.extend_from_slice(&[sig0_byte; 64]);
+        tx.extend_from_slice(&[0x80, 1, 0, 1, 2]);
+        tx.extend_from_slice(&[0x11; 32]);
+        tx.extend_from_slice(&[0x22; 32]);
+        tx.extend_from_slice(&[0x33; 32]);
+        tx.extend_from_slice(&[1, 1, 1, 0, 4, 1, 2, 3, 4]);
+        if with_lut {
+            tx.push(1);
+            tx.extend_from_slice(&[0x44; 32]);
+            tx.extend_from_slice(&[1, 0, 1, 1]);
+        } else {
+            tx.push(0);
+        }
+        tx
+    };
+
+    let v0_a = scheme
+        .parse_credential(&make_svm_hdr(&make_v0_tx(0x00, true)))
+        .expect("valid v0 tx with lookup table");
+    let v0_b = scheme
+        .parse_credential(&make_svm_hdr(&make_v0_tx(0xaa, true)))
+        .expect("valid v0 tx with mutated signature");
+    assert_eq!(v0_a.replay_material, v0_b.replay_material);
+    assert!(
+        scheme
+            .parse_credential(&make_svm_hdr(&make_v0_tx(0x00, false)))
+            .is_ok(),
+        "valid v0 tx without lookup tables must be accepted"
+    );
+
+    // Non-canonical signature count [0x81, 0x00].
+    let mut noncanon_sig = vec![0x81u8, 0x00];
+    noncanon_sig.extend_from_slice(&[0x00; 64]);
+    noncanon_sig.extend_from_slice(&[1, 0, 1, 2]);
+    noncanon_sig.extend_from_slice(&[0x11; 32]);
+    noncanon_sig.extend_from_slice(&[0x22; 32]);
+    noncanon_sig.extend_from_slice(&[0x33; 32]);
+    noncanon_sig.extend_from_slice(&[1, 1, 1, 0, 1, 0]);
+
+    // sig_count = 0.
+    let zero_sig = vec![0u8, 0, 0, 0];
+
+    // sig_count = 32 (kept under 2048B decoded limit so the sig-count check itself rejects it).
+    let mut too_many_sigs = vec![32u8];
+    too_many_sigs.extend_from_slice(&[0x00; 64]);
+    too_many_sigs.extend_from_slice(&[32, 0, 0]);
+
+    // Truncated legacy message (< 3 bytes).
+    let mut trunc_legacy = vec![1u8];
+    trunc_legacy.extend_from_slice(&[0x00; 64]);
+    trunc_legacy.extend_from_slice(&[1, 0]);
+
+    // Legacy header-only without account_keys / blockhash / instructions.
+    let mut header_only_legacy = vec![1u8];
+    header_only_legacy.extend_from_slice(&[0x00; 64]);
+    header_only_legacy.extend_from_slice(&[1, 0, 1]);
+
+    // Truncated v0 message (< 4 bytes).
+    let mut trunc_v0 = vec![1u8];
+    trunc_v0.extend_from_slice(&[0x00; 64]);
+    trunc_v0.extend_from_slice(&[0x80, 1, 0]);
+
+    // v0 missing address_table_lookups count.
+    let mut v0_no_lut_count = vec![1u8];
+    v0_no_lut_count.extend_from_slice(&[0x00; 64]);
+    v0_no_lut_count.extend_from_slice(&[0x80, 1, 0, 1, 2]);
+    v0_no_lut_count.extend_from_slice(&[0x11; 32]);
+    v0_no_lut_count.extend_from_slice(&[0x22; 32]);
+    v0_no_lut_count.extend_from_slice(&[0x33; 32]);
+    v0_no_lut_count.extend_from_slice(&[1, 1, 1, 0, 1, 0]);
+
+    // Mismatched header num_required_signatures (legacy & v0).
+    let mut mismatch_legacy = valid_solana_tx(0x00, b"test");
+    mismatch_legacy[65] = 2;
+    let mut mismatch_v0 = make_v0_tx(0x00, false);
+    mismatch_v0[66] = 2;
+
+    // Unsupported version prefix 0x81.
+    let mut bad_version = make_v0_tx(0x00, false);
+    bad_version[65] = 0x81;
+
+    // num_readonly_signed > num_required_signatures.
+    let mut bad_ro_signed = valid_solana_tx(0x00, b"test");
+    bad_ro_signed[66] = 2;
+
+    // num_keys < num_required_signatures.
+    let mut too_few_keys = vec![1u8];
+    too_few_keys.extend_from_slice(&[0x00; 64]);
+    too_few_keys.extend_from_slice(&[1, 0, 0, 0]);
+    too_few_keys.extend_from_slice(&[0x33; 32]);
+    too_few_keys.push(0);
+
+    // num_readonly_unsigned > num_keys - num_required_signatures.
+    let mut bad_ro_unsigned = valid_solana_tx(0x00, b"test");
+    bad_ro_unsigned[67] = 2;
+
+    for (label, bad_tx) in [
+        ("non-canonical sig count", noncanon_sig),
+        ("zero sig count", zero_sig),
+        ("32 sig count", too_many_sigs),
+        ("truncated legacy header", trunc_legacy),
+        ("legacy header only", header_only_legacy),
+        ("truncated v0 header", trunc_v0),
+        ("v0 missing lut count", v0_no_lut_count),
+        ("legacy header sig mismatch", mismatch_legacy),
+        ("v0 header sig mismatch", mismatch_v0),
+        ("unsupported version 0x81", bad_version),
+        ("readonly_signed > required", bad_ro_signed),
+        ("num_keys < required", too_few_keys),
+        ("readonly_unsigned > unsigned keys", bad_ro_unsigned),
+    ] {
+        assert!(
+            scheme.parse_credential(&make_svm_hdr(&bad_tx)).is_err(),
+            "{label} must be rejected"
+        );
+    }
 }
