@@ -40,6 +40,7 @@ pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 100_000;
 const MAX_SINGLE_RECEIPT_BYTES: usize = 8 * 1024;
 const DEFAULT_MAX_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
 const PURGE_BUDGET: usize = 64;
+const MAX_RECEIPT_PURGE_SCAN: usize = 256;
 
 /// Transport-neutral HTTP request fed into [`ResourceServer::handle`].
 #[derive(Clone, Debug)]
@@ -316,6 +317,7 @@ impl MemoryReplayStore {
             let need_entry_room = needed_entries > 0
                 && state.entries.len().saturating_add(needed_entries) > self.max_entries;
             let need_receipt_room = needed_receipt_bytes > 0
+                && inspected < MAX_RECEIPT_PURGE_SCAN
                 && state
                     .total_receipt_bytes
                     .saturating_add(needed_receipt_bytes)
@@ -342,6 +344,7 @@ impl MemoryReplayStore {
     }
 
     fn mark_pending_locked(&self, state: &mut MemoryReplayState, key: &str, now: Instant) {
+        evict_if_expired(state, key, now);
         let expires_at = now + self.ttl;
         if let Some(entry) = state.entries.get_mut(key) {
             match entry.status {
@@ -1583,10 +1586,13 @@ pub(crate) fn check_outbound_policy(
     {
         return Err("upstream payment asset is not allowlisted");
     }
-    if let Some(ref cap) = policy.max_amount_per_request
-        && wire::cmp_atomic_amount(effective_amount, cap) == Ordering::Greater
-    {
-        return Err("upstream payment amount exceeds max_amount_per_request");
+    if let Some(ref cap) = policy.max_amount_per_request {
+        if !wire::is_positive_atomic_amount(cap) {
+            return Err("outbound max_amount_per_request is invalid");
+        }
+        if wire::cmp_atomic_amount(effective_amount, cap) == Ordering::Greater {
+            return Err("upstream payment amount exceeds max_amount_per_request");
+        }
     }
     if let Some(cap_amt) = max_session_spend {
         let Ok(req_amt) = effective_amount.parse::<u128>() else {

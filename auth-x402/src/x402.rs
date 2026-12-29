@@ -364,9 +364,7 @@ fn canonicalize_eip3009_nonce(nonce: &str) -> Result<String, SchemeError> {
     }
     let mut out = String::with_capacity(2 + rest.len());
     out.push_str("0x");
-    for b in rest.bytes() {
-        out.push(b.to_ascii_lowercase() as char);
-    }
+    out.push_str(&rest.to_ascii_lowercase());
     Ok(out)
 }
 
@@ -609,11 +607,6 @@ fn read_compact_u16(bytes: &[u8], cursor: &mut usize) -> Result<usize, SchemeErr
         len = i + 1;
         if byte & 0x80 == 0 {
             break;
-        }
-        if i == 2 {
-            return Err(SchemeError::MalformedCredential(
-                "SVM compact-u16 exceeds range",
-            ));
         }
     }
     *cursor = cursor
