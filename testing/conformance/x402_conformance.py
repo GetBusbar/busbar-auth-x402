@@ -21,10 +21,11 @@ import http.server
 import json
 import os
 import pathlib
+import shutil
+import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
@@ -39,9 +40,28 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def wait_port(port: int, timeout_s: float = 15.0) -> None:
+def free_port_pair() -> tuple[int, int]:
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock_a,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock_b,
+    ):
+        sock_a.bind(("127.0.0.1", 0))
+        sock_b.bind(("127.0.0.1", 0))
+        return int(sock_a.getsockname()[1]), int(sock_b.getsockname()[1])
+
+
+def wait_port(
+    port: int,
+    timeout_s: float = 15.0,
+    proc: subprocess.Popen[str] | None = None,
+) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"resource server exited early with rc={proc.returncode} "
+                f"before binding 127.0.0.1:{port}"
+            )
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.5):
                 return
@@ -92,19 +112,11 @@ def stage_instrument() -> pathlib.Path:
     )
 
 
-def example_binary_path(repo_root: pathlib.Path) -> pathlib.Path:
-    exe_name = "x402_resource_server.exe" if os.name == "nt" else "x402_resource_server"
-    return repo_root / "target" / "debug" / "examples" / exe_name
+def build_example(repo_root: pathlib.Path, upstream_dir: pathlib.Path) -> str | None:
+    if shutil.which("cargo") is None:
+        return "cargo not found on PATH"
 
-
-def locate_or_build_example(
-    repo_root: pathlib.Path, upstream_dir: pathlib.Path
-) -> tuple[pathlib.Path | None, str | None]:
     target_dir = repo_root / "target"
-    exe_path = example_binary_path(repo_root)
-    if exe_path.is_file():
-        return exe_path, None
-
     cmd = [
         "cargo",
         "build",
@@ -132,11 +144,9 @@ def locate_or_build_example(
             encoding="utf-8",
         )
         tail = (proc.stderr or proc.stdout).strip()[-600:]
-        return None, f"cargo build of x402_resource_server failed rc={proc.returncode}: {tail}"
+        return f"cargo build of x402_resource_server failed rc={proc.returncode}: {tail}"
 
-    if exe_path.is_file():
-        return exe_path, None
-    return None, f"x402_resource_server built rc=0 but binary not found at: {exe_path}"
+    return None
 
 
 def run_x402conf(src: pathlib.Path, args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -299,127 +309,114 @@ def write_verdict(out_dir: pathlib.Path, status: str, armed: bool, reason: str) 
     (out_dir / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
 
 
-def main() -> int:
-    repo_root = pathlib.Path(__file__).resolve().parents[2]
-    out_dir = pathlib.Path(
-        os.environ.get(
-            "CONFORMANCE_OUT",
-            str(repo_root / "target" / "conformance" / "x402-conformance"),
-        )
-    )
+def run_conformance(out_dir: pathlib.Path, repo_root: pathlib.Path) -> int:
     upstream_dir = out_dir / "upstream"
 
-    with tempfile.TemporaryDirectory(prefix="busbar-x402-conf-") as tmp:
-        work = pathlib.Path(tmp)
+    src = stage_instrument()
+
+    # Leg 1: Control (official offline self-test: F1-F24, F3a, F14a, S5).
+    ctrl = run_x402conf(src, ["offline"])
+    save_upstream(upstream_dir, "offline", ctrl)
+    try:
+        ctrl_doc = parse_json_stdout(ctrl, "x402conf offline")
+        ctrl_results = ctrl_doc.get("results")
+        if not isinstance(ctrl_results, dict) or not isinstance(
+            ctrl_results.get("reference"), list
+        ):
+            raise ValueError("x402conf offline JSON missing results.reference list")
+        ref_rows = ctrl_results["reference"]
+        ref_ok = bool(ref_rows) and all(
+            isinstance(r, dict) and bool(r.get("pass")) for r in ref_rows
+        )
+        fault_keys = [k for k in ctrl_results if k != "reference"]
+        caught = bool(fault_keys) and all(
+            isinstance(ctrl_results[k], list)
+            and any(isinstance(r, dict) and not bool(r.get("pass")) for r in ctrl_results[k])
+            for k in fault_keys
+        )
+    except (ValueError, json.JSONDecodeError) as exc:
+        write_verdict(out_dir, "fail", True, f"control leg output unreadable: {exc}")
+        return 1
+
+    ctrl_verdict = str(ctrl_doc.get("verdict") or "")
+    if ctrl.returncode != 0 or ctrl_verdict != "pass" or not ref_ok or not caught:
+        write_verdict(
+            out_dir,
+            "fail",
+            True,
+            (
+                f"control leg (x402conf offline) failed rc={ctrl.returncode} "
+                f"verdict={ctrl_verdict!r} ref_ok={ref_ok} caught={caught}: "
+                f"{ctrl.stderr.strip()[:400]}"
+            ),
+        )
+        return 1
+
+    # Leg 2: Negative control (intentionally broken server MUST grade red).
+    neg_port = free_port()
+    neg_srv = http.server.ThreadingHTTPServer(("127.0.0.1", neg_port), BrokenResourceHandler)
+    neg_thread = threading.Thread(target=neg_srv.serve_forever, daemon=True)
+    neg_thread.start()
+    try:
+        neg = run_x402conf(
+            src,
+            [
+                "resource",
+                f"http://127.0.0.1:{neg_port}/paid",
+                "--malformed-header",
+                "--unpaid-head",
+                "--fail-on-error",
+            ],
+        )
+    finally:
+        neg_srv.shutdown()
+        neg_srv.server_close()
+
+    save_upstream(upstream_dir, "negative-control", neg)
+    neg_ok = neg.returncode == 1
+    neg_verdict = ""
+    if neg_ok:
         try:
-            src = stage_instrument()
-        except Exception as exc:
-            write_verdict(out_dir, "fail", True, f"instrument staging failed: {exc}")
-            return 1
+            neg_doc = parse_json_stdout(neg, "x402conf negative control")
+            neg_verdict = str(neg_doc.get("verdict") or "")
+            neg_ok = neg_verdict == "fail"
+        except (ValueError, json.JSONDecodeError):
+            neg_ok = False
+    if not neg_ok:
+        write_verdict(
+            out_dir,
+            "fail",
+            True,
+            (
+                f"negative control failed: broken 402 server did not grade red "
+                f"(rc={neg.returncode}, verdict={neg_verdict!r})"
+            ),
+        )
+        return 1
 
-        # Leg 1: Control (official offline self-test: F1-F24, F3a, F14a, S5).
-        ctrl = run_x402conf(src, ["offline"])
-        save_upstream(upstream_dir, "offline", ctrl)
-        try:
-            ctrl_doc = parse_json_stdout(ctrl, "x402conf offline")
-            ctrl_results = ctrl_doc.get("results")
-            if not isinstance(ctrl_results, dict) or not isinstance(
-                ctrl_results.get("reference"), list
-            ):
-                raise ValueError("x402conf offline JSON missing results.reference list")
-            ref_rows = ctrl_results["reference"]
-            ref_ok = bool(ref_rows) and all(
-                isinstance(r, dict) and bool(r.get("pass")) for r in ref_rows
-            )
-            fault_keys = [k for k in ctrl_results if k != "reference"]
-            caught = bool(fault_keys) and all(
-                isinstance(ctrl_results[k], list)
-                and any(isinstance(r, dict) and not bool(r.get("pass")) for r in ctrl_results[k])
-                for k in fault_keys
-            )
-        except (ValueError, json.JSONDecodeError) as exc:
-            write_verdict(out_dir, "fail", True, f"control leg output unreadable: {exc}")
-            return 1
-
-        ctrl_verdict = str(ctrl_doc.get("verdict") or "")
-        if ctrl.returncode != 0 or ctrl_verdict != "pass" or not ref_ok or not caught:
-            write_verdict(
-                out_dir,
-                "fail",
-                True,
-                (
-                    f"control leg (x402conf offline) failed rc={ctrl.returncode} "
-                    f"verdict={ctrl_verdict!r} ref_ok={ref_ok} caught={caught}: "
-                    f"{ctrl.stderr.strip()[:400]}"
-                ),
-            )
-            return 1
-
-        # Leg 2: Negative control (intentionally broken server MUST grade red).
-        neg_port = free_port()
-        neg_srv = http.server.ThreadingHTTPServer(("127.0.0.1", neg_port), BrokenResourceHandler)
-        neg_thread = threading.Thread(target=neg_srv.serve_forever, daemon=True)
-        neg_thread.start()
-        try:
-            neg = run_x402conf(
-                src,
-                [
-                    "resource",
-                    f"http://127.0.0.1:{neg_port}/paid",
-                    "--malformed-header",
-                    "--unpaid-head",
-                    "--fail-on-error",
-                ],
-            )
-        finally:
-            neg_srv.shutdown()
-            neg_srv.server_close()
-
-        save_upstream(upstream_dir, "negative-control", neg)
-        neg_ok = neg.returncode == 1
-        neg_verdict = ""
-        if neg_ok:
-            try:
-                neg_doc = parse_json_stdout(neg, "x402conf negative control")
-                neg_verdict = str(neg_doc.get("verdict") or "")
-                neg_ok = neg_verdict == "fail"
-            except (ValueError, json.JSONDecodeError):
-                neg_ok = False
-        if not neg_ok:
-            write_verdict(
-                out_dir,
-                "fail",
-                True,
-                (
-                    f"negative control failed: broken 402 server did not grade red "
-                    f"(rc={neg.returncode}, verdict={neg_verdict!r})"
-                ),
-            )
-            return 1
-
-        # Leg 3: Subject (live busbar-auth-x402 loopback resource server + facilitator,
-        # either supplied via X402_RESOURCE_URL/X402_FACILITATOR_URL or booted from the example).
-        pre_res_url = os.environ.get("X402_RESOURCE_URL")
-        pre_fac_url = os.environ.get("X402_FACILITATOR_URL")
-        proc: subprocess.Popen[str] | None = None
+    # Leg 3: Subject (live busbar-auth-x402 loopback resource server + facilitator,
+    # either supplied via X402_RESOURCE_URL/X402_FACILITATOR_URL or booted from the example).
+    pre_res_url = os.environ.get("X402_RESOURCE_URL")
+    pre_fac_url = os.environ.get("X402_FACILITATOR_URL")
+    proc: subprocess.Popen[str] | None = None
+    stderr_log = None
+    try:
         if pre_res_url and pre_fac_url:
             res_url = pre_res_url
             fac_url = pre_fac_url
         else:
-            built_example, build_err = locate_or_build_example(repo_root, upstream_dir)
-            if built_example is None:
-                write_verdict(
-                    out_dir,
-                    "fail",
-                    True,
-                    build_err or "failed to locate or build x402_resource_server",
-                )
+            build_err = build_example(repo_root, upstream_dir)
+            if build_err is not None:
+                write_verdict(out_dir, "fail", True, build_err)
                 return 1
-            res_port = free_port()
-            fac_port = free_port()
+            res_port, fac_port = free_port_pair()
             srv_env = os.environ.copy()
             srv_env["X402_LISTEN_ADDR"] = f"127.0.0.1:{res_port}"
             srv_env["X402_MOCK_FACILITATOR_ADDR"] = f"127.0.0.1:{fac_port}"
+            upstream_dir.mkdir(parents=True, exist_ok=True)
+            stderr_log = (upstream_dir / "resource_server.stderr.log").open(
+                "w", encoding="utf-8"
+            )
             proc = subprocess.Popen(
                 [
                     "cargo",
@@ -435,124 +432,120 @@ def main() -> int:
                 cwd=repo_root,
                 env=srv_env,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=stderr_log,
                 text=True,
+                start_new_session=True,
             )
             res_url = f"http://127.0.0.1:{res_port}/paid"
             fac_url = f"http://127.0.0.1:{fac_port}"
+            wait_port(res_port, proc=proc)
+            wait_port(fac_port, proc=proc)
 
-        try:
-            if proc is not None:
-                wait_port(int(res_url.rsplit(":", 1)[1].split("/", 1)[0]))
-                wait_port(int(fac_url.rsplit(":", 1)[1].split("/", 1)[0]))
-
-            res_check = run_x402conf(
-                src,
-                [
-                    "resource",
-                    res_url,
-                    "--malformed-header",
-                    "--unpaid-head",
-                    "--fail-on-error",
-                ],
-            )
-            save_upstream(upstream_dir, "resource", res_check)
-
-            fac_check = run_x402conf(
-                src,
-                [
-                    "live",
-                    fac_url,
-                    "--fail-on-error",
-                ],
-            )
-            save_upstream(upstream_dir, "live", fac_check)
-        finally:
-            if proc is not None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
-
-        try:
-            res_doc = parse_json_stdout(res_check, "x402conf resource")
-            fac_doc = parse_json_stdout(fac_check, "x402conf live")
-            res_passed, res_failed, res_skipped, res_skip_reasons, res_summaries = (
-                tally_target_doc(res_doc)
-            )
-            fac_passed, fac_failed, fac_skipped, fac_skip_reasons, fac_summaries = (
-                tally_target_doc(fac_doc)
-            )
-        except (ValueError, json.JSONDecodeError) as exc:
-            write_verdict(out_dir, "fail", True, f"subject output unreadable: {exc}")
-            return 1
-
-        passed = res_passed + fac_passed
-        failed = res_failed + fac_failed
-        skipped = res_skipped + fac_skipped
-        skip_reasons: dict[str, int] = dict(res_skip_reasons)
-        for reason, count in fac_skip_reasons.items():
-            skip_reasons[reason] = skip_reasons.get(reason, 0) + count
-
-        res_verdict = str(res_doc.get("verdict") or "")
-        fac_verdict = str(fac_doc.get("verdict") or "")
-        kit: dict[str, object] = {
-            "tool": "x402-conformance",
-            "version": INSTRUMENT_VERSION,
-            "commit": INSTRUMENT_COMMIT,
-            "offline_verdict": ctrl_verdict,
-            "resource_verdict": res_verdict,
-            "resource_summary": res_summaries,
-            "facilitator_verdict": fac_verdict,
-            "facilitator_summary": fac_summaries,
-        }
-        write_report(
-            out_dir,
-            passed=passed,
-            failed=failed,
-            skipped=skipped,
-            skip_reasons=skip_reasons,
-            control="pass",
-            negative_control="graded-red",
-            kit=kit,
+        res_check = run_x402conf(
+            src,
+            [
+                "resource",
+                res_url,
+                "--malformed-header",
+                "--unpaid-head",
+                "--fail-on-error",
+            ],
         )
+        save_upstream(upstream_dir, "resource", res_check)
 
-        if (
-            res_check.returncode != 0
-            or res_verdict != "pass"
-            or res_failed != 0
-            or res_passed == 0
-        ):
-            write_verdict(
-                out_dir,
-                "fail",
-                True,
-                (
-                    f"subject resource checks failed rc={res_check.returncode} "
-                    f"verdict={res_verdict!r} ({res_passed}/{res_passed + res_failed} passed): "
-                    f"{res_check.stdout.strip()[:400]}"
-                ),
-            )
-            return 1
-        if (
-            fac_check.returncode != 0
-            or fac_verdict != "pass"
-            or fac_failed != 0
-            or fac_passed == 0
-        ):
-            write_verdict(
-                out_dir,
-                "fail",
-                True,
-                (
-                    f"subject facilitator checks failed rc={fac_check.returncode} "
-                    f"verdict={fac_verdict!r} ({fac_passed}/{fac_passed + fac_failed} passed): "
-                    f"{fac_check.stdout.strip()[:400]}"
-                ),
-            )
-            return 1
+        fac_check = run_x402conf(
+            src,
+            [
+                "live",
+                fac_url,
+                "--fail-on-error",
+            ],
+        )
+        save_upstream(upstream_dir, "live", fac_check)
+    finally:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+        if stderr_log is not None:
+            stderr_log.close()
+
+    try:
+        res_doc = parse_json_stdout(res_check, "x402conf resource")
+        fac_doc = parse_json_stdout(fac_check, "x402conf live")
+        res_passed, res_failed, res_skipped, res_skip_reasons, res_summaries = (
+            tally_target_doc(res_doc)
+        )
+        fac_passed, fac_failed, fac_skipped, fac_skip_reasons, fac_summaries = (
+            tally_target_doc(fac_doc)
+        )
+    except (ValueError, json.JSONDecodeError) as exc:
+        write_verdict(out_dir, "fail", True, f"subject output unreadable: {exc}")
+        return 1
+
+    passed = res_passed + fac_passed
+    failed = res_failed + fac_failed
+    skipped = res_skipped + fac_skipped
+    skip_reasons: dict[str, int] = dict(res_skip_reasons)
+    for reason, count in fac_skip_reasons.items():
+        skip_reasons[reason] = skip_reasons.get(reason, 0) + count
+
+    res_verdict = str(res_doc.get("verdict") or "")
+    fac_verdict = str(fac_doc.get("verdict") or "")
+    kit: dict[str, object] = {
+        "tool": "x402-conformance",
+        "version": INSTRUMENT_VERSION,
+        "commit": INSTRUMENT_COMMIT,
+        "offline_verdict": ctrl_verdict,
+        "resource_verdict": res_verdict,
+        "resource_summary": res_summaries,
+        "facilitator_verdict": fac_verdict,
+        "facilitator_summary": fac_summaries,
+    }
+    write_report(
+        out_dir,
+        passed=passed,
+        failed=failed,
+        skipped=skipped,
+        skip_reasons=skip_reasons,
+        control="pass",
+        negative_control="graded-red",
+        kit=kit,
+    )
+
+    if res_check.returncode != 0 or res_verdict != "pass" or res_failed != 0 or res_passed == 0:
+        write_verdict(
+            out_dir,
+            "fail",
+            True,
+            (
+                f"subject resource checks failed rc={res_check.returncode} "
+                f"verdict={res_verdict!r} ({res_passed}/{res_passed + res_failed} passed): "
+                f"{res_check.stdout.strip()[:400]}"
+            ),
+        )
+        return 1
+    if fac_check.returncode != 0 or fac_verdict != "pass" or fac_failed != 0 or fac_passed == 0:
+        write_verdict(
+            out_dir,
+            "fail",
+            True,
+            (
+                f"subject facilitator checks failed rc={fac_check.returncode} "
+                f"verdict={fac_verdict!r} ({fac_passed}/{fac_passed + fac_failed} passed): "
+                f"{fac_check.stdout.strip()[:400]}"
+            ),
+        )
+        return 1
 
     total = passed + failed
     skip_note = f", {skipped} skipped" if skipped else ""
@@ -567,6 +560,24 @@ def main() -> int:
         ),
     )
     return 0
+
+
+def main() -> int:
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    out_dir = pathlib.Path(
+        os.environ.get(
+            "CONFORMANCE_OUT",
+            str(repo_root / "target" / "conformance" / "x402-conformance"),
+        )
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for stale in (out_dir / "verdict.json", out_dir / "report.json"):
+        stale.unlink(missing_ok=True)
+    try:
+        return run_conformance(out_dir, repo_root)
+    except Exception as exc:
+        write_verdict(out_dir, "fail", True, f"conformance runner failed: {exc}")
+        return 1
 
 
 if __name__ == "__main__":

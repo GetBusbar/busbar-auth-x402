@@ -132,11 +132,140 @@ pub struct Settings {
     pub outbound: Option<OutboundSettings>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawResourceInfo {
+    url: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    service_name: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    icon_url: Option<String>,
+}
+
+impl From<RawResourceInfo> for ResourceInfo {
+    fn from(r: RawResourceInfo) -> Self {
+        Self {
+            url: r.url,
+            description: r.description,
+            mime_type: r.mime_type,
+            service_name: r.service_name,
+            tags: r.tags,
+            icon_url: r.icon_url,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawPaymentRequirements {
+    scheme: String,
+    network: String,
+    amount: String,
+    asset: String,
+    pay_to: String,
+    max_timeout_seconds: u64,
+    #[serde(default)]
+    extra: Option<json::Map>,
+}
+
+impl From<RawPaymentRequirements> for PaymentRequirements {
+    fn from(r: RawPaymentRequirements) -> Self {
+        Self {
+            scheme: r.scheme,
+            network: r.network,
+            amount: r.amount,
+            asset: r.asset,
+            pay_to: r.pay_to,
+            max_timeout_seconds: r.max_timeout_seconds,
+            extra: r.extra,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRoutePolicy {
+    path_prefix: String,
+    #[serde(default = "default_methods")]
+    methods: Vec<String>,
+    resource: RawResourceInfo,
+    accepts: Vec<RawPaymentRequirements>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSettings {
+    #[serde(default = "default_scheme")]
+    scheme: String,
+    facilitator_url: String,
+    #[serde(default = "default_api_prefix")]
+    facilitator_api_prefix: String,
+    #[serde(default)]
+    facilitator_auth_secret: Option<SecretRef>,
+    #[serde(default = "default_replay_ttl_s")]
+    replay_ttl_s: u64,
+    #[serde(default)]
+    routes: Vec<RawRoutePolicy>,
+    #[serde(default)]
+    cors: CorsSettings,
+    #[serde(default)]
+    outbound: Option<OutboundSettings>,
+}
+
+fn has_dot_traversal_or_backslash(s: &str) -> bool {
+    if s.contains("..") || s.contains('\\') {
+        return true;
+    }
+    s.as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1] == b'2' && matches!(w[2], b'e' | b'E'))
+}
+
+fn is_already_canonical_path(s: &str) -> bool {
+    if s == "/" {
+        return true;
+    }
+    s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains('%')
+        && !s.contains("//")
+        && !s.contains("/./")
+        && !s.contains("/../")
+        && !s.ends_with("/.")
+        && !s.ends_with("/..")
+        && !s.bytes().any(|b| b.is_ascii_uppercase())
+}
+
 impl Settings {
     /// Parses and validates raw JSON settings bytes, failing closed on any invalid value.
     pub fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
-        let settings: Self =
+        let raw: RawSettings =
             json::parse(bytes).map_err(|_| "settings must be a valid busbar-auth-x402 object")?;
+        let settings = Self {
+            scheme: raw.scheme,
+            facilitator_url: raw.facilitator_url,
+            facilitator_api_prefix: raw.facilitator_api_prefix,
+            facilitator_auth_secret: raw.facilitator_auth_secret,
+            replay_ttl_s: raw.replay_ttl_s,
+            routes: raw
+                .routes
+                .into_iter()
+                .map(|r| RoutePolicy {
+                    path_prefix: r.path_prefix,
+                    methods: r.methods,
+                    resource: r.resource.into(),
+                    accepts: r.accepts.into_iter().map(Into::into).collect(),
+                })
+                .collect(),
+            cors: raw.cors,
+            outbound: raw.outbound,
+        };
         settings.validate()?;
         Ok(settings)
     }
@@ -147,13 +276,22 @@ impl Settings {
             return Err("settings.scheme must be \"x402\" for this build");
         }
         wire::validate_http_url(&self.facilitator_url, true, false)?;
+        if has_dot_traversal_or_backslash(&self.facilitator_url) {
+            return Err("facilitator_url must not contain dot traversal or backslashes");
+        }
+        if self.facilitator_auth_secret.is_some() && !self.facilitator_url.starts_with("https://") {
+            return Err("facilitator_url must use https:// when facilitator_auth_secret is set");
+        }
+        if self.facilitator_api_prefix.len() > 128 {
+            return Err("facilitator_api_prefix must be at most 128 bytes");
+        }
         if !self.facilitator_api_prefix.is_empty() && !self.facilitator_api_prefix.starts_with('/')
         {
             return Err("facilitator_api_prefix must be empty or start with '/'");
         }
         if self.facilitator_api_prefix.contains('?')
             || self.facilitator_api_prefix.contains('#')
-            || self.facilitator_api_prefix.contains("..")
+            || has_dot_traversal_or_backslash(&self.facilitator_api_prefix)
             || self
                 .facilitator_api_prefix
                 .bytes()
@@ -176,6 +314,9 @@ impl Settings {
             return Err("cors.max_age_s must be in 0..=86400");
         }
         for origin in &self.cors.allowed_origins {
+            if origin.len() > 512 {
+                return Err("cors.allowed_origins entries must be at most 512 bytes");
+            }
             if origin == "*" || origin.eq_ignore_ascii_case("null") {
                 return Err("cors.allowed_origins must not contain '*' or 'null'");
             }
@@ -207,7 +348,8 @@ impl Settings {
     #[must_use]
     pub fn supported_url(&self) -> String {
         let base = self.facilitator_url.trim_end_matches('/');
-        format!("{base}/supported")
+        let prefix = self.facilitator_api_prefix.trim_end_matches('/');
+        format!("{base}{prefix}/supported")
     }
 
     /// Finds the most specific matching [`RoutePolicy`] for a canonical path.
@@ -227,16 +369,50 @@ impl Settings {
                 if !r.path_prefix.starts_with('/') {
                     return None;
                 }
-                let norm = crate::resource::canonicalize_path(&r.path_prefix);
-                if path_matches_canonical_prefix(canonical_path, &norm) {
-                    Some((norm.len(), idx))
+                if is_already_canonical_path(&r.path_prefix) {
+                    if path_matches_canonical_prefix(canonical_path, &r.path_prefix) {
+                        Some((r.path_prefix.len(), idx))
+                    } else {
+                        None
+                    }
                 } else {
-                    None
+                    let norm = crate::resource::canonicalize_path(&r.path_prefix);
+                    if path_matches_canonical_prefix(canonical_path, &norm) {
+                        Some((norm.len(), idx))
+                    } else {
+                        None
+                    }
                 }
             })
             .max_by_key(|(len, _)| *len)
             .map(|(_, idx)| idx)
     }
+}
+
+/// Precomputes canonical route prefixes sorted by descending specificity for zero-alloc matching.
+#[must_use]
+pub(crate) fn build_route_prefixes(settings: &Settings) -> Vec<(String, usize)> {
+    let mut prefixes: Vec<(String, usize)> = settings
+        .routes
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.path_prefix.starts_with('/'))
+        .map(|(idx, r)| (crate::resource::canonicalize_path(&r.path_prefix), idx))
+        .collect();
+    prefixes.sort_by_key(|(a, _)| std::cmp::Reverse(a.len()));
+    prefixes
+}
+
+/// Matches a canonical path against precomputed descending-length route prefixes.
+#[must_use]
+pub(crate) fn match_precomputed_route(
+    prefixes: &[(String, usize)],
+    canonical_path: &str,
+) -> Option<usize> {
+    prefixes
+        .iter()
+        .find(|(prefix, _)| path_matches_canonical_prefix(canonical_path, prefix))
+        .map(|(_, idx)| *idx)
 }
 
 /// Checks whether `canonical_path` equals `norm_prefix` or sits under `norm_prefix/`.
@@ -254,6 +430,9 @@ fn path_matches_canonical_prefix(canonical_path: &str, norm_prefix: &str) -> boo
 }
 
 fn validate_route(route: &RoutePolicy) -> Result<(), &'static str> {
+    if route.path_prefix.len() > 512 {
+        return Err("route.path_prefix must be at most 512 bytes");
+    }
     if !route.path_prefix.starts_with('/') {
         return Err("route.path_prefix must start with '/'");
     }
@@ -270,11 +449,12 @@ fn validate_route(route: &RoutePolicy) -> Result<(), &'static str> {
     if route.methods.is_empty()
         || route.methods.iter().any(|m| {
             m.is_empty()
+                || m.len() > 16
                 || m.bytes()
                     .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
         })
     {
-        return Err("route.methods must be non-empty valid HTTP methods");
+        return Err("route.methods must be non-empty valid HTTP methods (max 16 bytes each)");
     }
     wire::validate_resource_info(&route.resource)?;
     if route.accepts.is_empty() {
@@ -324,8 +504,29 @@ fn validate_outbound(out: &OutboundSettings) -> Result<(), &'static str> {
             return Err("outbound.allowed_networks entries must be valid CAIP-2 identifiers");
         }
     }
-    if out.allowed_schemes.is_empty() {
-        return Err("outbound.allowed_schemes must be non-empty");
+    for asset in &out.allowed_assets {
+        if asset.is_empty()
+            || asset.len() > 128
+            || asset
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(
+                "outbound.allowed_assets entries must be 1..=128 bytes without whitespace or control chars",
+            );
+        }
+    }
+    if out.allowed_schemes.is_empty()
+        || out.allowed_schemes.iter().any(|s| {
+            s.is_empty()
+                || s.len() > 64
+                || s.bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        })
+    {
+        return Err(
+            "outbound.allowed_schemes must be non-empty entries of 1..=64 bytes without whitespace or control chars",
+        );
     }
     Ok(())
 }

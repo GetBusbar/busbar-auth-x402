@@ -23,7 +23,7 @@
       "type": "string",
       "maxLength": 128,
       "default": "/v2/x402",
-      "description": "Path prefix prepended to /verify and /settle on the facilitator."
+      "description": "Path prefix prepended to /verify, /settle, and /supported on the facilitator."
     },
     "facilitator_auth_secret": {
       "type": "object",
@@ -32,7 +32,8 @@
       "properties": {
         "$secret": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 4294967295
         }
       },
       "description": "Optional host secret handle supplying an Authorization header to the facilitator."

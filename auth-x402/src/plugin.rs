@@ -22,10 +22,11 @@ use busbar_plugin_sdk::typed::{
 
 use crate::resource::{
     ClaimGuard, MemoryReplayStore, ReplayStore, build_idempotency_key, build_replay_key,
-    canonicalize_path, payers_match, validate_settle_response, verify_outbound_payload_and_charge,
+    build_resource_url, canonicalize_path, is_valid_payer, non_empty_payer,
+    validate_settle_response, verify_outbound_payload_and_charge,
 };
-use crate::scheme::{PaymentFlow, PaymentScheme};
-use crate::settings::Settings;
+use crate::scheme::PaymentFlow;
+use crate::settings::{Settings, build_route_prefixes, match_precomputed_route};
 use crate::wire::{
     self, ERR_SETTLEMENT_PENDING, FacilitatorRequest, HEADER_PAYMENT_SIGNATURE,
     HEADER_PAYMENT_SIGNATURE_LOWER, MAX_PAYMENT_SIGNATURE_HEADER_BYTES, SettleResponse,
@@ -52,6 +53,10 @@ struct OutboundBudget {
 /// One opened `busbar-auth-x402` plugin instance.
 pub struct X402Auth {
     settings: Settings,
+    verify_url: String,
+    settle_url: String,
+    supported_url: String,
+    route_prefixes: Vec<(String, usize)>,
     scheme: X402V2Scheme,
     replay: MemoryReplayStore,
     outbound_spent: Mutex<OutboundBudget>,
@@ -80,25 +85,30 @@ impl X402Auth {
         Ok(Some(resolved))
     }
 
-    async fn post_facilitator(
+    async fn post_facilitator_json<T: serde::de::DeserializeOwned>(
         &self,
         cx: Ctx<'static>,
         url: &str,
         body: &[u8],
-    ) -> Result<Vec<u8>, Fail> {
-        let auth = self.facilitator_headers(cx).await?;
-        let mut headers: Vec<(&str, &[u8])> = vec![
+        auth: Option<&busbar_plugin_sdk::secure::SecureVec>,
+        parse_err: &'static str,
+    ) -> Result<T, Fail> {
+        let mut headers: [(&str, &[u8]); 4] = [
             ("content-type", b"application/json"),
             ("accept", b"application/json"),
             ("accept-encoding", b"identity"),
+            ("authorization", b""),
         ];
-        if let Some(ref secret) = auth {
-            headers.push(("authorization", secret.as_slice()));
-        }
+        let header_count = if let Some(secret) = auth {
+            headers[3] = ("authorization", secret.as_slice());
+            4
+        } else {
+            3
+        };
         let fetch = Fetch {
             method: "POST",
             url,
-            headers: &headers,
+            headers: &headers[..header_count],
             body,
             max_body: MAX_FACILITATOR_BODY,
             trust: TrustHandle::NONE,
@@ -114,7 +124,8 @@ impl X402Auth {
                 "facilitator returned non-200 status",
             ));
         }
-        Ok(fetched.body.as_slice().to_vec())
+        json::parse(fetched.body.as_slice())
+            .map_err(|_| Fail::failed_because(failed::F_UPSTREAM, parse_err))
     }
 }
 
@@ -123,9 +134,17 @@ impl Plugin for X402Auth {
 
     fn open(_cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
         let parsed = Settings::parse(settings).map_err(config_refusal)?;
+        let verify_url = parsed.verify_url();
+        let settle_url = parsed.settle_url();
+        let supported_url = parsed.supported_url();
+        let route_prefixes = build_route_prefixes(&parsed);
         let replay = MemoryReplayStore::with_limits(parsed.replay_ttl_s, MAX_REPLAY_ENTRIES);
         Ok(Self {
             settings: parsed,
+            verify_url,
+            settle_url,
+            supported_url,
+            route_prefixes,
             scheme: X402V2Scheme::new(),
             replay,
             outbound_spent: Mutex::new(OutboundBudget::default()),
@@ -176,7 +195,7 @@ impl Auth for X402Auth {
                 return VerifyPrecheck::NotMine;
             };
             let canonical = canonicalize_path(r.path);
-            let Some(route_idx) = self.settings.match_route_idx(&canonical) else {
+            let Some(route_idx) = match_precomputed_route(&self.route_prefixes, &canonical) else {
                 return VerifyPrecheck::NotMine;
             };
             if hdr_iter.next().is_some() {
@@ -200,16 +219,7 @@ impl Auth for X402Auth {
             {
                 return VerifyPrecheck::Bad("HTTP method not allowed for paid route");
             }
-            let resource_url = if !r.authority.is_empty() {
-                let proto = if route.resource.url.starts_with("http://") {
-                    "http"
-                } else {
-                    "https"
-                };
-                format!("{proto}://{}{canonical}", r.authority)
-            } else {
-                route.resource.url.clone()
-            };
+            let resource_url = build_resource_url(&canonical, route);
             VerifyPrecheck::Ready {
                 route_idx,
                 resource_url,
@@ -227,18 +237,18 @@ impl Auth for X402Auth {
             } => (&self.settings.routes[route_idx], resource_url, raw_sig),
         };
 
-        let parsed = self
+        let (parsed, payload) = self
             .scheme
-            .parse_credential(&raw_sig)
+            .parse_x402_header(&raw_sig)
             .map_err(|e| Deny::BadCredential.because(e.message()))?;
 
-        let matched = self
-            .scheme
-            .match_requirement(&parsed, route, &resource_url)
-            .map_err(|e| Deny::BadCredential.because(e.message()))?;
-
-        let payload = X402V2Scheme::decode_payload(&parsed)
-            .map_err(|e| Deny::BadCredential.because(e.message()))?;
+        let matched = X402V2Scheme::match_requirement_with_payload(
+            &parsed,
+            &payload.accepted,
+            route,
+            &resource_url,
+        )
+        .map_err(|e| Deny::BadCredential.because(e.message()))?;
 
         let replay_key = build_replay_key(
             X402_SCHEME_ID,
@@ -250,26 +260,30 @@ impl Auth for X402Auth {
             .as_deref()
             .map(|id| build_idempotency_key(&matched.requirement.network, id));
 
-        // Compute deterministic host SHA-256 replay key before reserving local slots.
+        // Compute deterministic host SHA-256 digests so local replay state stores fixed-size keys.
         let mut digest = Digest::empty();
         cx.services()
             .digest_into(Hash::Sha256, replay_key.as_bytes(), &mut digest)
             .map_err(|_| Fail::failed_because(failed::F_INTERNAL, "host SHA-256 failed"))?;
         let replay_key_hash = format!("x402/{}", codec::hex_lower(digest.as_slice()));
 
-        if !self.replay.claim(&replay_key) {
-            return Err(Deny::BadCredential.because("payment already used or in flight"));
-        }
-        if let Some(ref ik) = idemp_key
-            && !self.replay.claim(ik)
-        {
-            self.replay.release(&replay_key);
-            return Err(Deny::BadCredential
-                .because("duplicate payment-identifier already settled or in flight"));
-        }
-        let guard = ClaimGuard::new(&self.replay, replay_key, idemp_key);
+        let idemp_key_hash = if let Some(ref ik) = idemp_key {
+            let mut id_digest = Digest::empty();
+            cx.services()
+                .digest_into(Hash::Sha256, ik.as_bytes(), &mut id_digest)
+                .map_err(|_| Fail::failed_because(failed::F_INTERNAL, "host SHA-256 failed"))?;
+            Some(format!("x402i/{}", codec::hex_lower(id_digest.as_slice())))
+        } else {
+            None
+        };
+
+        self.replay
+            .claim_pair(&replay_key_hash, idemp_key_hash.as_deref())
+            .map_err(|reason| Deny::BadCredential.because(reason))?;
+        let mut guard = ClaimGuard::new(&self.replay, replay_key_hash.clone(), idemp_key_hash);
 
         let cred_amount = parsed.amount;
+        let payer_hint = parsed.payer_hint;
         let fac_req = FacilitatorRequest {
             x402_version: X402_VERSION,
             payment_payload: payload,
@@ -277,90 +291,164 @@ impl Auth for X402Auth {
         };
         let fac_body = json::to_vec(&fac_req)
             .map_err(|_| Fail::failed_because(failed::F_INTERNAL, "failed to encode request"))?;
+        drop(fac_req);
 
-        let (payer, tx_hash) = match matched.flow {
+        let auth_secret = match matched.flow {
+            PaymentFlow::Authorization | PaymentFlow::Upfront => {
+                self.facilitator_headers(cx).await?
+            }
+            PaymentFlow::Escrow => {
+                guard.release();
+                return Err(config_refusal(
+                    "escrow flow is not yet supported on inbound routes",
+                ));
+            }
+        };
+
+        let (payer, tx_hash, settled_amount) = match matched.flow {
             PaymentFlow::Authorization => {
-                let raw_verify = self
-                    .post_facilitator(cx, &self.settings.verify_url(), &fac_body)
-                    .await?;
-                let verify: VerifyResponse = json::parse(&raw_verify).map_err(|_| {
-                    Fail::failed_because(
-                        failed::F_UPSTREAM,
+                let verify: VerifyResponse = self
+                    .post_facilitator_json(
+                        cx,
+                        &self.verify_url,
+                        &fac_body,
+                        auth_secret.as_ref(),
                         "malformed facilitator verify response",
                     )
-                })?;
+                    .await?;
                 if !verify.is_valid {
                     guard.release();
                     return Err(Deny::BadCredential.because("facilitator rejected payment"));
                 }
+                let verify_payer = non_empty_payer(verify.payer.as_deref());
+                if let Some(vp) = verify_payer {
+                    if !is_valid_payer(vp) {
+                        guard.release();
+                        return Err(Deny::BadCredential.because("invalid facilitator payer"));
+                    }
+                    if let Some(hint) = payer_hint.as_deref()
+                        && !wire::addresses_equal(&matched.requirement.network, hint, vp)
+                    {
+                        guard.release();
+                        return Err(Deny::BadCredential.because("verification payer mismatch"));
+                    }
+                }
 
-                let raw_settle = self
-                    .post_facilitator(cx, &self.settings.settle_url(), &fac_body)
-                    .await?;
-                let settle: SettleResponse = json::parse(&raw_settle).map_err(|_| {
-                    Fail::failed_because(
-                        failed::F_UPSTREAM,
+                guard.begin_settle();
+                let settle: SettleResponse = self
+                    .post_facilitator_json(
+                        cx,
+                        &self.settle_url,
+                        &fac_body,
+                        auth_secret.as_ref(),
                         "malformed facilitator settle response",
                     )
-                })?;
-                if let (Some(vp), Some(sp)) = (verify.payer.as_deref(), settle.payer.as_deref())
-                    && !payers_match(&matched.requirement.network, vp, sp)
-                {
-                    guard.release();
-                    return Err(Deny::BadCredential.because("settlement payer mismatch"));
-                }
+                    .await?;
                 if let Err(reason) =
                     validate_settle_response(&settle, &matched.requirement, &cred_amount)
                 {
-                    if reason == ERR_SETTLEMENT_PENDING {
+                    if reason == ERR_SETTLEMENT_PENDING
+                        || settle.success
+                        || !settle.transaction.is_empty()
+                    {
                         guard.mark_pending();
                     } else {
                         guard.release();
                     }
                     return Err(Deny::BadCredential.because(reason));
                 }
-                guard.commit(settle.clone());
-                let payer = settle
-                    .payer
-                    .or(verify.payer)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "anonymous-payer".to_owned());
-                (payer, settle.transaction)
+                let settle_payer = non_empty_payer(settle.payer.as_deref());
+                if let Some(sp) = settle_payer {
+                    if !is_valid_payer(sp) {
+                        guard.mark_pending();
+                        return Err(Deny::BadCredential.because("invalid settlement payer"));
+                    }
+                    if let Some(vp) = verify_payer
+                        && !wire::addresses_equal(&matched.requirement.network, vp, sp)
+                    {
+                        guard.mark_pending();
+                        return Err(Deny::BadCredential.because("settlement payer mismatch"));
+                    }
+                    if let Some(hint) = payer_hint.as_deref()
+                        && !wire::addresses_equal(&matched.requirement.network, hint, sp)
+                    {
+                        guard.mark_pending();
+                        return Err(Deny::BadCredential.because("settlement payer mismatch"));
+                    }
+                }
+                let payer = settle_payer
+                    .or(verify_payer)
+                    .unwrap_or("anonymous-payer")
+                    .to_owned();
+                let tx_hash = settle.transaction.clone();
+                let settled_amount = settle.amount.clone();
+                guard.commit(settle);
+                (payer, tx_hash, settled_amount)
             }
-            PaymentFlow::Upfront | PaymentFlow::Escrow => {
-                let raw_resp = self
-                    .post_facilitator(cx, &self.settings.settle_url(), &fac_body)
-                    .await?;
-                let settle: SettleResponse = json::parse(&raw_resp).map_err(|_| {
-                    Fail::failed_because(
-                        failed::F_UPSTREAM,
+            PaymentFlow::Upfront => {
+                guard.begin_settle();
+                let settle: SettleResponse = self
+                    .post_facilitator_json(
+                        cx,
+                        &self.settle_url,
+                        &fac_body,
+                        auth_secret.as_ref(),
                         "malformed facilitator settle response",
                     )
-                })?;
+                    .await?;
                 if let Err(reason) =
                     validate_settle_response(&settle, &matched.requirement, &cred_amount)
                 {
-                    if reason == ERR_SETTLEMENT_PENDING {
+                    if reason == ERR_SETTLEMENT_PENDING
+                        || settle.success
+                        || !settle.transaction.is_empty()
+                    {
                         guard.mark_pending();
                     } else {
                         guard.release();
                     }
                     return Err(Deny::BadCredential.because(reason));
                 }
-                guard.commit(settle.clone());
-                let payer = settle
-                    .payer
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "anonymous-payer".to_owned());
-                (payer, settle.transaction)
+                let settle_payer = non_empty_payer(settle.payer.as_deref());
+                if let Some(sp) = settle_payer {
+                    if !is_valid_payer(sp) {
+                        guard.mark_pending();
+                        return Err(Deny::BadCredential.because("invalid settlement payer"));
+                    }
+                    if let Some(hint) = payer_hint.as_deref()
+                        && !wire::addresses_equal(&matched.requirement.network, hint, sp)
+                    {
+                        guard.mark_pending();
+                        return Err(Deny::BadCredential.because("settlement payer mismatch"));
+                    }
+                }
+                let payer = settle_payer.unwrap_or("anonymous-payer").to_owned();
+                let tx_hash = settle.transaction.clone();
+                let settled_amount = settle.amount.clone();
+                guard.commit(settle);
+                (payer, tx_hash, settled_amount)
+            }
+            PaymentFlow::Escrow => {
+                guard.release();
+                return Err(config_refusal(
+                    "escrow flow is not yet supported on inbound routes",
+                ));
             }
         };
 
-        let subject = format!("x402:{}:{payer}", matched.requirement.network);
+        let payer_out = if matched.requirement.network.starts_with("eip155:") {
+            payer.to_ascii_lowercase()
+        } else {
+            payer
+        };
+        let amount_claim = settled_amount
+            .as_deref()
+            .unwrap_or(&matched.requirement.amount);
+        let subject = format!("x402:{}:{payer_out}", matched.requirement.network);
         let mut id = v.allow(&subject)?;
         id.claim("x402.network", matched.requirement.network.as_bytes())?;
         id.claim("x402.scheme", matched.requirement.scheme.as_bytes())?;
-        id.claim("x402.amount", matched.requirement.amount.as_bytes())?;
+        id.claim("x402.amount", amount_claim.as_bytes())?;
         id.claim("x402.asset", matched.requirement.asset.as_bytes())?;
         id.claim("x402.pay_to", matched.requirement.pay_to.as_bytes())?;
         id.claim("x402.flow", matched.flow.as_str().as_bytes())?;
@@ -439,11 +527,9 @@ impl Auth for X402Auth {
             OutHeader::Valid(s) => s,
         };
 
-        let parsed = self
+        let (_parsed, payload) = self
             .scheme
-            .parse_credential(&raw_sig)
-            .map_err(|e| Fail::refused_because(refused::R_DENIED, e.message()))?;
-        let payload = X402V2Scheme::decode_payload(&parsed)
+            .parse_x402_header(&raw_sig)
             .map_err(|e| Fail::refused_because(refused::R_DENIED, e.message()))?;
 
         if policy.max_session_spend.is_some() {
@@ -460,13 +546,17 @@ impl Auth for X402Auth {
                         "upstream payment would exceed max_session_spend",
                     )
                 })?;
-            out.header(HEADER_PAYMENT_SIGNATURE, raw_sig.as_bytes())?;
+            let canonical_hdr = wire::encode_base64_json(&payload)
+                .map_err(|reason| Fail::refused_because(refused::R_DENIED, reason))?;
+            out.header(HEADER_PAYMENT_SIGNATURE, canonical_hdr.as_bytes())?;
             out.cache_s(0)?;
             budget.spent = new_spent;
         } else {
             verify_outbound_payload_and_charge(policy, &payload, 0)
                 .map_err(|reason| Fail::refused_because(refused::R_DENIED, reason))?;
-            out.header(HEADER_PAYMENT_SIGNATURE, raw_sig.as_bytes())?;
+            let canonical_hdr = wire::encode_base64_json(&payload)
+                .map_err(|reason| Fail::refused_because(refused::R_DENIED, reason))?;
+            out.header(HEADER_PAYMENT_SIGNATURE, canonical_hdr.as_bytes())?;
             out.cache_s(0)?;
         }
         Ok(())
@@ -474,18 +564,21 @@ impl Auth for X402Auth {
 
     async fn refresh(&self, cx: Ctx<'static>, out: &mut Refreshed<'_>) -> Result<(), Fail> {
         let auth = self.facilitator_headers(cx).await?;
-        let mut headers: Vec<(&str, &[u8])> = vec![
+        let mut headers: [(&str, &[u8]); 3] = [
             ("accept", b"application/json"),
             ("accept-encoding", b"identity"),
+            ("authorization", b""),
         ];
-        if let Some(ref secret) = auth {
-            headers.push(("authorization", secret.as_slice()));
-        }
-        let url = self.settings.supported_url();
+        let header_count = if let Some(ref secret) = auth {
+            headers[2] = ("authorization", secret.as_slice());
+            3
+        } else {
+            2
+        };
         let fetch = Fetch {
             method: "GET",
-            url: &url,
-            headers: &headers,
+            url: &self.supported_url,
+            headers: &headers[..header_count],
             body: &[],
             max_body: MAX_FACILITATOR_BODY,
             trust: TrustHandle::NONE,

@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use busbar_auth_x402::resource::{
     FacilitatorClient, FacilitatorError, HttpRequest, HttpResponse, MemoryReplayStore,
@@ -23,23 +24,28 @@ use busbar_auth_x402::resource::{
 };
 use busbar_auth_x402::settings::{CorsSettings, RoutePolicy, Settings};
 use busbar_auth_x402::wire::{
-    FacilitatorRequest, PaymentRequirements, ResourceInfo, SettleResponse, SupportedKind,
-    SupportedResponse, VerifyResponse, X402_VERSION,
+    FacilitatorRequest, HEADER_PAYMENT_SIGNATURE, PaymentRequirements, ResourceInfo,
+    SettleResponse, SupportedKind, SupportedResponse, VerifyResponse, X402_VERSION,
 };
 use busbar_plugin_sdk::json::{self, Value};
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 const BASE_SEPOLIA: &str = "eip155:84532";
 const BASE_SEPOLIA_USDC: &str = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
 const DEMO_PAY_TO: &str = "0x209693Bc6afc0C5328bA36FaF03C514EF312287C";
 const DEMO_SIGNER: &str = "0x1111111111111111111111111111111111111111";
+const FACILITATOR_TIMEOUT: Duration = Duration::from_secs(10);
+const CONN_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 256;
 
 struct HttpFacilitator {
     verify_url: String,
@@ -57,39 +63,48 @@ impl HttpFacilitator {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, "/"),
         };
-        let stream = TcpStream::connect(authority)
-            .await
-            .map_err(|_| FacilitatorError::Unavailable("connect failed"))?;
-        let io = TokioIo(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|_| FacilitatorError::Unavailable("handshake failed"))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        tokio::time::timeout(FACILITATOR_TIMEOUT, async move {
+            let stream = TcpStream::connect(authority)
+                .await
+                .map_err(|_| FacilitatorError::Unavailable("connect failed"))?;
+            let io = TokioIo(stream);
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(|_| FacilitatorError::Unavailable("handshake failed"))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
 
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri(path)
-            .header("host", authority)
-            .header("content-type", "application/json")
-            .header("accept", "application/json")
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|_| FacilitatorError::Protocol("bad request"))?;
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header("host", authority)
+                .header("content-type", "application/json")
+                .header("accept", "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .map_err(|_| FacilitatorError::Protocol("bad request"))?;
 
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|_| FacilitatorError::Unavailable("send failed"))?;
-        if resp.status() != StatusCode::OK {
-            return Err(FacilitatorError::Protocol("non-200 facilitator response"));
-        }
-        let collected = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|_| FacilitatorError::Unavailable("body read failed"))?;
-        Ok(collected.to_bytes().to_vec())
+            let resp = sender
+                .send_request(req)
+                .await
+                .map_err(|_| FacilitatorError::Unavailable("send failed"))?;
+            if resp.status() != StatusCode::OK {
+                return Err(FacilitatorError::Protocol("non-200 facilitator response"));
+            }
+            let collected = Limited::new(resp.into_body(), MAX_HTTP_BODY_BYTES)
+                .collect()
+                .await
+                .map_err(|err| {
+                    if err.is::<LengthLimitError>() {
+                        FacilitatorError::Protocol("facilitator response exceeded size limit")
+                    } else {
+                        FacilitatorError::Unavailable("body read failed")
+                    }
+                })?;
+            Ok(collected.to_bytes().to_vec())
+        })
+        .await
+        .map_err(|_| FacilitatorError::Unavailable("facilitator timeout"))?
     }
 }
 
@@ -157,15 +172,26 @@ async fn run_mock_facilitator(addr: SocketAddr) {
     let listener = TcpListener::bind(addr)
         .await
         .expect("bind mock facilitator");
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            break;
+        let (stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("mock facilitator accept error: {err}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+            drop(stream);
+            continue;
         };
         tokio::spawn(async move {
+            let _permit = permit;
             let svc = service_fn(|req: Request<Incoming>| async move {
                 let path = req.uri().path().to_owned();
                 let method = req.method().clone();
-                if method == Method::GET && path == "/supported" {
+                if method == Method::GET && (path == "/supported" || path.ends_with("/supported")) {
                     let mut signers = BTreeMap::new();
                     signers.insert("eip155:*".to_owned(), vec![DEMO_SIGNER.to_owned()]);
                     let supported = SupportedResponse {
@@ -187,12 +213,24 @@ async fn run_mock_facilitator(addr: SocketAddr) {
                             .expect("response"),
                     );
                 }
-                let raw = req
-                    .into_body()
+                let raw = match Limited::new(req.into_body(), MAX_HTTP_BODY_BYTES)
                     .collect()
                     .await
-                    .map(|c| c.to_bytes().to_vec())
-                    .unwrap_or_default();
+                {
+                    Ok(collected) => collected.to_bytes().to_vec(),
+                    Err(err) if err.is::<LengthLimitError>() => {
+                        return Ok(Response::builder()
+                            .status(StatusCode::PAYLOAD_TOO_LARGE)
+                            .body(Full::new(Bytes::from_static(b"{}")))
+                            .expect("response"));
+                    }
+                    Err(_) => {
+                        return Ok(Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .body(Full::new(Bytes::from_static(b"{}")))
+                            .expect("response"));
+                    }
+                };
                 let parsed: Result<FacilitatorRequest, _> = json::parse(&raw);
                 let Ok(fac) = parsed else {
                     return Ok(Response::builder()
@@ -250,9 +288,11 @@ async fn run_mock_facilitator(addr: SocketAddr) {
                     .body(Full::new(Bytes::from_static(b"{}")))
                     .expect("response"))
             });
-            let _ = http1::Builder::new()
-                .serve_connection(TokioIo(stream), svc)
-                .await;
+            let _ = tokio::time::timeout(
+                CONN_TIMEOUT,
+                http1::Builder::new().serve_connection(TokioIo(stream), svc),
+            )
+            .await;
         });
     }
 }
@@ -329,12 +369,23 @@ async fn main() {
         .expect("bind resource server");
     eprintln!("busbar-auth-x402 resource server listening on http://{listen}/paid");
 
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            break;
+        let (stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("resource server accept error: {err}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+            drop(stream);
+            continue;
         };
         let server = Arc::clone(&server);
         tokio::spawn(async move {
+            let _permit = permit;
             let svc = service_fn(move |req: Request<Incoming>| {
                 let server = Arc::clone(&server);
                 async move {
@@ -350,9 +401,13 @@ async fn main() {
                         .headers()
                         .iter()
                         .filter_map(|(k, v)| {
-                            v.to_str()
-                                .ok()
-                                .map(|val| (k.as_str().to_owned(), val.to_owned()))
+                            if let Ok(val) = v.to_str() {
+                                Some((k.as_str().to_owned(), val.to_owned()))
+                            } else if k.as_str().eq_ignore_ascii_case(HEADER_PAYMENT_SIGNATURE) {
+                                Some((k.as_str().to_owned(), "\x01".to_owned()))
+                            } else {
+                                None
+                            }
                         })
                         .collect();
                     let http_req = HttpRequest {
@@ -389,9 +444,11 @@ async fn main() {
                     )
                 }
             });
-            let _ = http1::Builder::new()
-                .serve_connection(TokioIo(stream), svc)
-                .await;
+            let _ = tokio::time::timeout(
+                CONN_TIMEOUT,
+                http1::Builder::new().serve_connection(TokioIo(stream), svc),
+            )
+            .await;
         });
     }
 }

@@ -45,12 +45,14 @@ Key wire invariants enforced by `busbar-auth-x402`:
 4. **Facilitator API (V2 section 7)**:
    - `POST <prefix>/verify` (read-only verification)
    - `POST <prefix>/settle` (state-committing settlement)
-   - `GET /supported` (`kinds[]`, `extensions[]`, `signers{}` validated on `refresh`)
+   - `GET <prefix>/supported` (`kinds[]`, `extensions[]`, `signers{}` validated on `refresh`)
 5. **Security and Conformance Safety Properties**:
    - Strict fail-closed handling on `settlement_pending`, facilitator timeout, non-200, malformed
      JSON, or empty `transaction` (R18).
-   - Atomic replay and `payment-identifier` idempotency binding over
-     `(scheme, network, payer, replay_material, canonical_path)` via host SHA-256 (R11, R12, R40, R41).
+   - Atomic replay and `payment-identifier` idempotency enforcement via two global keys hashed
+     with host SHA-256: replay key `(scheme, network, replay_material)` and idempotency key
+     `(network, id)` (neither is scoped to `canonical_path`, so cross-route replay is blocked,
+     and `payment-identifier` is globally unique across payers; R11, R12, R40, R41).
    - Path canonicalization defeating trailing-slash, double-slash, case, and percent-encoding
      bypasses (R40).
    - Unpaid `HEAD` answers HTTP 402 with `PAYMENT-REQUIRED` and empty body without reaching the
@@ -64,14 +66,15 @@ Key wire invariants enforced by `busbar-auth-x402`:
 
 ## 3. Pluggable HTTP 402 Payment Scheme Seam
 
-`plugins/busbar-auth-x402/src/scheme.rs` defines the protocol-neutral `PaymentScheme` trait and
+`auth-x402/src/scheme.rs` defines the protocol-neutral `PaymentScheme` trait and
 `SchemeRegistry`:
 
 - `PaymentScheme::id()` (`"x402"`, `"mpp"`, ...)
 - `PaymentScheme::credential_header()` (`payment-signature` for x402 v2; `authorization` for MPP)
 - `PaymentScheme::challenge_header()` (`PAYMENT-REQUIRED` for x402 v2; `WWW-Authenticate` for MPP)
 - `PaymentScheme::receipt_header()` (`PAYMENT-RESPONSE` for x402 v2; `Payment-Receipt` for MPP)
-- `build_challenge`, `parse_credential`, `match_requirement`, `build_receipt`
+- `build_challenge`, `parse_credential`, `match_requirement`, `build_facilitator_request`,
+  `build_receipt`
 
 Because `Settings.scheme` defaults to `"x402"` and all replay protection, path canonicalization,
 CORS handling, flow state machine, and outbound spend governance operate against `PaymentScheme`,
@@ -83,7 +86,7 @@ gateway orchestration or Busbar's plugin ABI.
 Inspecting the frozen 1.6.0 `busbar-plugin-sdk` (`auth` ABI 3 rev 2, `hook` ABI 2 rev 2),
 `busbar-host`, and `busbar-engine` establishes the exact boundary:
 
-### What works today on frozen 1.6.0 ABI (`plugins/busbar-auth-x402/src/plugin.rs`)
+### What works today on frozen 1.6.0 ABI (`auth-x402/src/plugin.rs`)
 
 - **Inbound verification (`M_VERIFY_IO`)**: declares `D_CARRIER("payment-signature")`, decodes and
   validates `PaymentPayload`, computes replay claim keys via `HostExt::digest_into(Hash::Sha256)`
@@ -91,7 +94,7 @@ Inspecting the frozen 1.6.0 `busbar-plugin-sdk` (`auth` ABI 3 rev 2, `hook` ABI 
   `Need::FETCH` (`egress::PROVIDER`), resolves optional `facilitator_auth_secret` via
   `SecretHandle`, strips `payment-signature`, attaches payer identity and audit claims, and claims
   atomic replay via `Identity::replay`.
-- **Facilitator discovery (`M_REFRESH`)**: fetches `GET /supported` via `Need::FETCH` and validates
+- **Facilitator discovery (`M_REFRESH`)**: fetches `GET <prefix>/supported` via `Need::FETCH` and validates
   V2 `SupportedResponse` (`kinds[]`, `extensions[]`, `signers{}`).
 - **Outbound spend governance (`M_OUTBOUND`)**: declares `D_OUTBOUND_STYLE("x402")` with
   `Style::PER_REQUEST` and enforces per-request caps, network/asset/scheme allowlists before
@@ -122,7 +125,7 @@ for a small, backward-compatible additive **Auth Revision 3** extension (post-1.
      upstream HTTP 402 `PAYMENT-REQUIRED` / `WWW-Authenticate: Payment` challenges and final
      upstream usage units enables fully automated outbound `exact` and `upto` delegation.
 
-Until Auth rev 3 ships, `plugins/busbar-auth-x402/src/resource.rs` provides the full HTTP 402
+Until Auth rev 3 ships, `auth-x402/src/resource.rs` provides the full HTTP 402
 resource-server state machine tested end-to-end against third-party conformance.
 
 ## 5. Third-Party Conformance Suite (`atsp-protocol/x402-conformance`)
@@ -135,39 +138,35 @@ passing):
 - **Pinned release**: `v2.2.1`
   - Commit SHA: `eb962d0ddac9806b93b3f670b6b509836ddb2b15`
   - Archive SHA-256: `ba7727434a29bded5cc91c408cf50dec5fdaa11c3078775688a7a819a84dd47f`
-- **Harness**: `testing/x402-conformance/x402_conformance.py` implements Busbar's three-leg
+- **Harness**: `testing/conformance/x402_conformance.py` implements Busbar's three-leg
   conformance protocol (`busbar.conformance.verdict/1`):
   1. **Control leg**: `x402conf offline` (F1-F24, F3a, F14a, S5 reference & faulty facilitator checks).
   2. **Negative control leg**: intentionally broken 402 server must grade red on
      `x402conf resource --malformed-header --unpaid-head --fail-on-error`.
-  3. **Subject leg**: compiled `busbar-auth-x402` loopback HTTP server (`examples/x402_resource_server.rs`)
+  3. **Subject leg**: compiled `busbar-auth-x402` loopback HTTP server (`auth-x402/examples/x402_resource_server.rs`)
      plus loopback facilitator graded by `x402conf resource --malformed-header --unpaid-head --fail-on-error`
      (P1-P7, P11, P12, P15, R16a, R24) and `x402conf live --fail-on-error` (S0-S4).
-- **In-workspace Rust CI tests (`plugins/busbar-auth-x402/tests/`)**:
-  - `plugin_abi.rs`: drives `PLUGIN` across the real 1.6.0 C-ABI (`Admitted::linked`, `describe`,
+- **In-workspace Rust CI tests (`auth-x402/tests/` and `auth-x402-plugin/tests/`)**:
+  - `auth-x402-plugin/tests/plugin_abi.rs`: drives `PLUGIN` across the real 1.6.0 C-ABI (`Admitted::linked`, `describe`,
     `check`, `open`, `verify_io`, `outbound`, `refresh`, `SchemaCheck`).
-  - `scheme_seams.rs`: exercises `X402V2Scheme` alongside a mock RFC 7235 MPP adapter on the shared
+  - `auth-x402/tests/scheme_seams.rs`: exercises `X402V2Scheme` alongside a mock RFC 7235 MPP adapter on the shared
     `PaymentScheme` / `SchemeRegistry` seam.
-  - `conformance_http.rs`: boots the real `hyper` HTTP resource server and a fault-injecting
-    facilitator double on loopback, verifying P1-P7, P11, P15, R0-R11, R12, R16, R16a, R17, R18,
+  - `auth-x402/tests/conformance_http.rs`: boots the real `ResourceServer` and fault-injecting
+    facilitator doubles, verifying P1-P7, P11, P15, R0-R11, R12, R16, R16a, R17, R18,
     R19, R22, R24 (all 12 malformed header vectors), R36, R40, R41, R43, CORS, and outbound spend
     governance.
 
-## 6. Standalone Repository Bootstrap Spec (`GetBusbar/busbar-auth-x402`)
+## 6. Standalone Repository Layout and Follow-Ups (`GetBusbar/busbar-auth-x402`)
 
-When ready to graduate out of this draft prototype post-1.6.0:
+The standalone plugin repository is now populated with:
 
-1. **Create GitLab project** in `example-private/infra/gitlab/projects.tf` following `busbar-auth-cors`:
-   - Repository: `GetBusbar/busbar-auth-x402`
+1. **GitLab project** (`GetBusbar/busbar-auth-x402`):
    - Default branch: `dev` (protected), promotion branches `qa`, `main`
    - CI config path: `pipeline/plugin.yml@example-private/busbar-release:live`
-2. **Lift crate layout**:
-   - Move `plugins/busbar-auth-x402/` into `auth-x402/` and add thin `auth-x402-plugin/` cdylib
-     crate exporting `busbar_plugin_sdk::export!(busbar_auth_x402::PLUGIN)` under feature
-     `dropped-in`.
-   - Copy `plugins/busbar-auth-x402/testing/conformance/suites.tsv` and
-     `testing/x402-conformance/x402_conformance.py`, plus `testing/conformance/cases.toml` for
-     `busbar-plugin-conformance`.
+2. **Workspace crate layout**:
+   - `auth-x402/`: core rlib, schema (`settings.schema.json`), example (`examples/x402_resource_server.rs`), and HTTP/scheme tests.
+   - `auth-x402-plugin/`: thin cdylib crate exporting `busbar_plugin_sdk::export!(busbar_auth_x402::PLUGIN)` under feature `dropped-in`, plus C-ABI integration tests.
+   - `testing/conformance/`: `suites.tsv`, `x402_conformance.py`, and `cases.toml` for `busbar-plugin-conformance`.
 3. **Register in `busbar-release` and `conformance/registry.toml`**:
    - Stage `atsp-protocol/x402-conformance` `v2.2.1` (SHA-256 pinned) in `busbar-release`
      `ci/instruments.tsv`.

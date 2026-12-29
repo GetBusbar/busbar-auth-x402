@@ -16,13 +16,14 @@
 //! - R24: malformed payment headers return 400 with zero facilitator calls.
 //! - R43: error responses never echo `PAYMENT-SIGNATURE` or `Authorization` values.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::scheme::{PaymentFlow, PaymentScheme, SchemeError};
+use crate::scheme::{PaymentFlow, PaymentScheme, ReceiptHeader, SchemeError};
 use crate::settings::{OutboundSettings, RoutePolicy, Settings};
 use crate::wire::{
     self, ERR_SETTLEMENT_PENDING, FacilitatorRequest, PaymentPayload, PaymentRequired,
@@ -90,6 +91,34 @@ impl HttpResponse {
         self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
         self.headers.push((name, value));
     }
+
+    /// Appends `token` to `Vary`, merging all existing `Vary` header lines without losing any.
+    fn append_vary(&mut self, token: &str) {
+        let already = self.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("vary")
+                && v.split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case(token))
+        });
+        if already {
+            return;
+        }
+        let mut combined = String::new();
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case("vary") && !v.trim().is_empty() {
+                if !combined.is_empty() {
+                    combined.push_str(", ");
+                }
+                combined.push_str(v.trim());
+            }
+        }
+        if combined.is_empty() {
+            combined.push_str(token);
+        } else {
+            combined.push_str(", ");
+            combined.push_str(token);
+        }
+        self.set_header("vary", combined);
+    }
 }
 
 /// Errors returned by a [`FacilitatorClient`].
@@ -125,22 +154,54 @@ pub trait ReplayStore: Send + Sync {
     fn release(&self, key: &str);
     /// Marks `key` as durably settled with `response`.
     fn commit(&self, key: &str, response: SettleResponse);
-    /// Marks `key` as settlement-pending until expiry so `ERR_SETTLEMENT_PENDING` does not leak
-    /// in-flight slots indefinitely.
-    fn mark_pending(&self, key: &str) {
-        self.commit(
-            key,
-            SettleResponse {
-                success: false,
-                error_reason: Some(ERR_SETTLEMENT_PENDING.to_owned()),
-                error_message: None,
-                payer: None,
-                transaction: String::new(),
-                network: String::new(),
-                amount: None,
-                extensions: None,
-            },
-        );
+    /// Marks `key` as settlement-pending until expiry so `ERR_SETTLEMENT_PENDING` or ambiguous
+    /// post-dispatch settlement errors do not leak in-flight slots or allow double settlement.
+    fn mark_pending(&self, key: &str);
+    /// Atomically reserves `primary` and optional `secondary` replay/idempotency keys.
+    ///
+    /// Returns `Ok(())` when all requested keys are newly reserved, or `Err(reason)` naming the
+    /// conflict without leaving partial reservations behind.
+    fn claim_pair(&self, primary: &str, secondary: Option<&str>) -> Result<(), &'static str> {
+        if !self.claim(primary) {
+            return Err("payment already used or in flight");
+        }
+        if let Some(sec) = secondary
+            && sec != primary
+            && !self.claim(sec)
+        {
+            self.release(primary);
+            return Err("duplicate payment-identifier already settled or in flight");
+        }
+        Ok(())
+    }
+    /// Releases tentative claims on `primary` and optional `secondary`.
+    fn release_pair(&self, primary: &str, secondary: Option<&str>) {
+        self.release(primary);
+        if let Some(sec) = secondary
+            && sec != primary
+        {
+            self.release(sec);
+        }
+    }
+    /// Marks `primary` and optional `secondary` as durably settled with `response`.
+    fn commit_pair(&self, primary: &str, secondary: Option<&str>, response: SettleResponse) {
+        if let Some(sec) = secondary
+            && sec != primary
+        {
+            self.commit(primary, response.clone());
+            self.commit(sec, response);
+        } else {
+            self.commit(primary, response);
+        }
+    }
+    /// Marks `primary` and optional `secondary` as settlement-pending until expiry.
+    fn mark_pending_pair(&self, primary: &str, secondary: Option<&str>) {
+        self.mark_pending(primary);
+        if let Some(sec) = secondary
+            && sec != primary
+        {
+            self.mark_pending(sec);
+        }
     }
     /// Looks up a previously committed settlement for `key`.
     fn get_committed(&self, key: &str) -> Option<SettleResponse>;
@@ -162,7 +223,9 @@ struct CommittedEntry {
 struct MemoryReplayState {
     in_flight: BTreeSet<String>,
     pending: BTreeMap<String, Instant>,
+    pending_expiry: VecDeque<(Instant, String)>,
     committed: BTreeMap<String, CommittedEntry>,
+    committed_expiry: VecDeque<(Instant, String)>,
 }
 
 impl Default for MemoryReplayStore {
@@ -188,60 +251,168 @@ impl MemoryReplayStore {
             state: Mutex::new(MemoryReplayState::default()),
         }
     }
+
+    fn commit_locked(
+        &self,
+        state: &mut MemoryReplayState,
+        key: &str,
+        response: SettleResponse,
+        now: Instant,
+    ) {
+        let was_in_flight = state.in_flight.remove(key);
+        let was_pending = state.pending.remove(key).is_some();
+        let was_committed = state.committed.contains_key(key);
+        if !was_in_flight && !was_pending && !was_committed {
+            purge_expired(state, now);
+            let total = state.in_flight.len() + state.committed.len() + state.pending.len();
+            if total >= self.max_entries {
+                return;
+            }
+        }
+        let expires_at = now + self.ttl;
+        state.committed.insert(
+            key.to_owned(),
+            CommittedEntry {
+                response,
+                expires_at,
+            },
+        );
+        state
+            .committed_expiry
+            .push_back((expires_at, key.to_owned()));
+    }
+
+    fn mark_pending_locked(&self, state: &mut MemoryReplayState, key: &str, now: Instant) {
+        let was_in_flight = state.in_flight.remove(key);
+        let was_pending = state.pending.contains_key(key);
+        if state.committed.contains_key(key) {
+            return;
+        }
+        if !was_in_flight && !was_pending {
+            purge_expired(state, now);
+            let total = state.in_flight.len() + state.committed.len() + state.pending.len();
+            if total >= self.max_entries {
+                return;
+            }
+        }
+        let expires_at = now + self.ttl;
+        state.pending.insert(key.to_owned(), expires_at);
+        state.pending_expiry.push_back((expires_at, key.to_owned()));
+    }
 }
 
 fn purge_expired(state: &mut MemoryReplayState, now: Instant) {
-    state.committed.retain(|_, entry| entry.expires_at > now);
-    state.pending.retain(|_, expires_at| *expires_at > now);
+    while let Some((exp, _)) = state.committed_expiry.front() {
+        if *exp > now {
+            break;
+        }
+        if let Some((_, key)) = state.committed_expiry.pop_front()
+            && state
+                .committed
+                .get(&key)
+                .is_some_and(|entry| entry.expires_at <= now)
+        {
+            state.committed.remove(&key);
+        }
+    }
+    while let Some((exp, _)) = state.pending_expiry.front() {
+        if *exp > now {
+            break;
+        }
+        if let Some((_, key)) = state.pending_expiry.pop_front()
+            && state.pending.get(&key).is_some_and(|&e| e <= now)
+        {
+            state.pending.remove(&key);
+        }
+    }
 }
 
 impl ReplayStore for MemoryReplayStore {
     fn claim(&self, key: &str) -> bool {
+        self.claim_pair(key, None).is_ok()
+    }
+
+    fn claim_pair(&self, primary: &str, secondary: Option<&str>) -> Result<(), &'static str> {
         let Ok(mut guard) = self.state.lock() else {
-            return false;
+            return Err("payment already used or in flight");
         };
         let now = Instant::now();
         purge_expired(&mut guard, now);
-        if guard.committed.contains_key(key)
-            || guard.pending.contains_key(key)
-            || guard.in_flight.contains(key)
+        if guard.committed.contains_key(primary)
+            || guard.pending.contains_key(primary)
+            || guard.in_flight.contains(primary)
         {
-            return false;
+            return Err("payment already used or in flight");
+        }
+        let mut needed = 1usize;
+        if let Some(sec) = secondary
+            && sec != primary
+        {
+            if guard.committed.contains_key(sec)
+                || guard.pending.contains_key(sec)
+                || guard.in_flight.contains(sec)
+            {
+                return Err("duplicate payment-identifier already settled or in flight");
+            }
+            needed = 2;
         }
         let total = guard.in_flight.len() + guard.committed.len() + guard.pending.len();
-        if total >= self.max_entries {
-            return false;
+        if total.saturating_add(needed) > self.max_entries {
+            return Err("replay store capacity exceeded");
         }
-        guard.in_flight.insert(key.to_owned());
-        true
+        guard.in_flight.insert(primary.to_owned());
+        if needed == 2
+            && let Some(sec) = secondary
+        {
+            guard.in_flight.insert(sec.to_owned());
+        }
+        Ok(())
     }
 
     fn release(&self, key: &str) {
+        self.release_pair(key, None);
+    }
+
+    fn release_pair(&self, primary: &str, secondary: Option<&str>) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.in_flight.remove(key);
+            guard.in_flight.remove(primary);
+            if let Some(sec) = secondary {
+                guard.in_flight.remove(sec);
+            }
         }
     }
 
     fn commit(&self, key: &str, response: SettleResponse) {
+        self.commit_pair(key, None, response);
+    }
+
+    fn commit_pair(&self, primary: &str, secondary: Option<&str>, response: SettleResponse) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.in_flight.remove(key);
-            guard.pending.remove(key);
-            let expires_at = Instant::now() + self.ttl;
-            guard.committed.insert(
-                key.to_owned(),
-                CommittedEntry {
-                    response,
-                    expires_at,
-                },
-            );
+            let now = Instant::now();
+            if let Some(sec) = secondary
+                && sec != primary
+            {
+                self.commit_locked(&mut guard, primary, response.clone(), now);
+                self.commit_locked(&mut guard, sec, response, now);
+            } else {
+                self.commit_locked(&mut guard, primary, response, now);
+            }
         }
     }
 
     fn mark_pending(&self, key: &str) {
+        self.mark_pending_pair(key, None);
+    }
+
+    fn mark_pending_pair(&self, primary: &str, secondary: Option<&str>) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.in_flight.remove(key);
-            let expires_at = Instant::now() + self.ttl;
-            guard.pending.insert(key.to_owned(), expires_at);
+            let now = Instant::now();
+            self.mark_pending_locked(&mut guard, primary, now);
+            if let Some(sec) = secondary
+                && sec != primary
+            {
+                self.mark_pending_locked(&mut guard, sec, now);
+            }
         }
     }
 
@@ -256,12 +427,14 @@ impl ReplayStore for MemoryReplayStore {
     }
 }
 
-/// RAII guard that releases claimed replay/idempotency keys if an async flow is cancelled/dropped.
+/// RAII guard that releases tentative claims before settlement dispatch, or marks them pending
+/// if an async flow is cancelled/dropped after `POST /settle` has been dispatched.
 pub(crate) struct ClaimGuard<'a, R: ReplayStore> {
     replay: &'a R,
     replay_key: String,
     idemp_key: Option<String>,
     armed: bool,
+    settling: bool,
 }
 
 impl<'a, R: ReplayStore> ClaimGuard<'a, R> {
@@ -271,36 +444,35 @@ impl<'a, R: ReplayStore> ClaimGuard<'a, R> {
             replay_key,
             idemp_key,
             armed: true,
+            settling: false,
         }
+    }
+
+    pub(crate) fn begin_settle(&mut self) {
+        self.settling = true;
     }
 
     pub(crate) fn release(mut self) {
         if self.armed {
             self.armed = false;
-            self.replay.release(&self.replay_key);
-            if let Some(ref ik) = self.idemp_key {
-                self.replay.release(ik);
-            }
+            self.replay
+                .release_pair(&self.replay_key, self.idemp_key.as_deref());
         }
     }
 
     pub(crate) fn commit(mut self, settle: SettleResponse) {
         if self.armed {
             self.armed = false;
-            self.replay.commit(&self.replay_key, settle.clone());
-            if let Some(ref ik) = self.idemp_key {
-                self.replay.commit(ik, settle);
-            }
+            self.replay
+                .commit_pair(&self.replay_key, self.idemp_key.as_deref(), settle);
         }
     }
 
     pub(crate) fn mark_pending(mut self) {
         if self.armed {
             self.armed = false;
-            self.replay.mark_pending(&self.replay_key);
-            if let Some(ref ik) = self.idemp_key {
-                self.replay.mark_pending(ik);
-            }
+            self.replay
+                .mark_pending_pair(&self.replay_key, self.idemp_key.as_deref());
         }
     }
 }
@@ -309,9 +481,12 @@ impl<R: ReplayStore> Drop for ClaimGuard<'_, R> {
     fn drop(&mut self) {
         if self.armed {
             self.armed = false;
-            self.replay.release(&self.replay_key);
-            if let Some(ref ik) = self.idemp_key {
-                self.replay.release(ik);
+            if self.settling {
+                self.replay
+                    .mark_pending_pair(&self.replay_key, self.idemp_key.as_deref());
+            } else {
+                self.replay
+                    .release_pair(&self.replay_key, self.idemp_key.as_deref());
             }
         }
     }
@@ -333,12 +508,16 @@ pub(crate) fn build_idempotency_key(network: &str, id: &str) -> String {
 }
 
 #[must_use]
-pub(crate) fn payers_match(network: &str, a: &str, b: &str) -> bool {
-    if network.starts_with("eip155:") {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a == b
-    }
+pub(crate) fn non_empty_payer(payer: Option<&str>) -> Option<&str> {
+    payer.filter(|s| !s.is_empty())
+}
+
+#[must_use]
+pub(crate) fn is_valid_payer(payer: &str) -> bool {
+    !payer.is_empty()
+        && !payer
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b':')
 }
 
 pub(crate) fn validate_settle_response(
@@ -406,17 +585,21 @@ pub fn canonicalize_path(raw: &str) -> String {
     out
 }
 
-fn percent_decode_ascii(input: &str) -> String {
+fn percent_decode_ascii(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
+    let Some(first_pct) = bytes.iter().position(|&b| b == b'%') else {
+        return Cow::Borrowed(input);
+    };
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
+    out.extend_from_slice(&bytes[..first_pct]);
+    let mut i = first_pct;
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
         {
             let decoded = (hi << 4) | lo;
-            if (0x20..=0x7E).contains(&decoded) {
+            if is_unreserved_or_slash(decoded) {
                 out.push(decoded);
                 i += 3;
                 continue;
@@ -425,7 +608,14 @@ fn percent_decode_ascii(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+    match String::from_utf8(out) {
+        Ok(s) => Cow::Owned(s),
+        Err(_) => Cow::Borrowed(input),
+    }
+}
+
+fn is_unreserved_or_slash(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/')
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -440,6 +630,7 @@ fn hex_val(b: u8) -> Option<u8> {
 /// Complete HTTP 402 resource-server paywall orchestrator parameterized by [`PaymentScheme`].
 pub struct ResourceServer<F, R> {
     settings: Settings,
+    route_prefixes: Vec<(String, usize)>,
     scheme: Arc<dyn PaymentScheme>,
     facilitator: F,
     replay: R,
@@ -464,8 +655,10 @@ where
         facilitator: F,
         replay: R,
     ) -> Self {
+        let route_prefixes = crate::settings::build_route_prefixes(&settings);
         Self {
             settings,
+            route_prefixes,
             scheme,
             facilitator,
             replay,
@@ -478,14 +671,23 @@ where
         H: FnOnce(&HttpRequest) -> Fut,
         Fut: Future<Output = HttpResponse>,
     {
+        let is_head = req.method.eq_ignore_ascii_case("HEAD");
         let canonical = canonicalize_path(&req.path);
-        let Some(route) = self.settings.match_route(&canonical) else {
+        let Some(route_idx) =
+            crate::settings::match_precomputed_route(&self.route_prefixes, &canonical)
+        else {
+            let body = if is_head {
+                Vec::new()
+            } else {
+                wire::redacted_error_body("not_found", "route not found").into_bytes()
+            };
             return HttpResponse {
                 status: 404,
                 headers: vec![("content-type".to_owned(), "application/json".to_owned())],
-                body: wire::redacted_error_body("not_found", "route not found").into_bytes(),
+                body,
             };
         };
+        let route = &self.settings.routes[route_idx];
 
         if req.method.eq_ignore_ascii_case("OPTIONS") {
             return self.handle_cors_preflight(req, route);
@@ -495,22 +697,20 @@ where
         let mut cred_iter = req.header_values(cred_header_name);
         let raw_cred = cred_iter.next();
         if cred_iter.next().is_some() {
-            let mut resp = HttpResponse {
-                status: 400,
-                headers: vec![
-                    ("content-type".to_owned(), "application/json".to_owned()),
-                    ("cache-control".to_owned(), "private, no-store".to_owned()),
-                ],
-                body: wire::redacted_error_body("invalid_payment", "duplicate payment header")
-                    .into_bytes(),
-            };
+            let mut resp = self.error_400("duplicate payment header");
+            if is_head {
+                resp.body.clear();
+            }
             self.apply_cors(req, &mut resp);
             return resp;
         }
 
-        let is_head = req.method.eq_ignore_ascii_case("HEAD");
+        let missing_cred_msg = format!(
+            "{} header is required",
+            cred_header_name.to_ascii_uppercase()
+        );
 
-        // R16 / R16a: unpaid HEAD returns 402 + PAYMENT-REQUIRED with empty body; paid HEAD never settles.
+        // R16 / R16a: unpaid HEAD returns 402 + challenge header with empty body; paid HEAD never settles.
         if is_head {
             let mut resp = if raw_cred.is_some() {
                 HttpResponse {
@@ -522,12 +722,8 @@ where
                     body: Vec::new(),
                 }
             } else {
-                let mut challenge_resp = self.challenge_402(
-                    req,
-                    &canonical,
-                    route,
-                    Some("PAYMENT-SIGNATURE header is required"),
-                );
+                let mut challenge_resp =
+                    self.challenge_402(&canonical, route, Some(&missing_cred_msg));
                 challenge_resp.body.clear();
                 challenge_resp
             };
@@ -554,12 +750,7 @@ where
         }
 
         let Some(raw_header) = raw_cred else {
-            let mut resp = self.challenge_402(
-                req,
-                &canonical,
-                route,
-                Some("PAYMENT-SIGNATURE header is required"),
-            );
+            let mut resp = self.challenge_402(&canonical, route, Some(&missing_cred_msg));
             self.apply_cors(req, &mut resp);
             return resp;
         };
@@ -567,30 +758,18 @@ where
         // Parse & structurally validate before any facilitator call (R24).
         let parsed = match self.scheme.parse_credential(raw_header) {
             Ok(p) => p,
-            Err(SchemeError::MalformedCredential(msg)) => {
-                let mut resp = HttpResponse {
-                    status: 400,
-                    headers: vec![
-                        ("content-type".to_owned(), "application/json".to_owned()),
-                        ("cache-control".to_owned(), "private, no-store".to_owned()),
-                    ],
-                    body: wire::redacted_error_body("invalid_payment", msg).into_bytes(),
-                };
-                self.apply_cors(req, &mut resp);
-                return resp;
-            }
             Err(err) => {
-                let mut resp = self.challenge_402(req, &canonical, route, Some(err.message()));
+                let mut resp = self.scheme_error_response(&canonical, route, err);
                 self.apply_cors(req, &mut resp);
                 return resp;
             }
         };
 
-        let resource_url = build_resource_url(req, &canonical, route);
+        let resource_url = build_resource_url(&canonical, route);
         let matched = match self.scheme.match_requirement(&parsed, route, &resource_url) {
             Ok(m) => m,
             Err(err) => {
-                let mut resp = self.challenge_402(req, &canonical, route, Some(err.message()));
+                let mut resp = self.scheme_error_response(&canonical, route, err);
                 self.apply_cors(req, &mut resp);
                 return resp;
             }
@@ -606,61 +785,33 @@ where
             .as_deref()
             .map(|id| build_idempotency_key(&matched.requirement.network, id));
 
-        // Reserve replay key atomically BEFORE verification/settlement.
-        if !self.replay.claim(&replay_key) {
-            let mut resp = self.challenge_402(
-                req,
-                &canonical,
-                route,
-                Some("payment already used or in flight"),
-            );
-            self.apply_cors(req, &mut resp);
-            return resp;
-        }
-        if let Some(ref ik) = idemp_key
-            && !self.replay.claim(ik)
-        {
-            self.replay.release(&replay_key);
-            let mut resp = self.challenge_402(
-                req,
-                &canonical,
-                route,
-                Some("duplicate payment-identifier already settled or in flight"),
-            );
+        // Reserve replay and idempotency keys atomically BEFORE verification/settlement.
+        if let Err(reason) = self.replay.claim_pair(&replay_key, idemp_key.as_deref()) {
+            let mut resp = self.challenge_402(&canonical, route, Some(reason));
             self.apply_cors(req, &mut resp);
             return resp;
         }
 
         let guard = ClaimGuard::new(&self.replay, replay_key, idemp_key);
 
-        let payload = match X402V2Scheme::decode_payload(&parsed) {
-            Ok(p) => p,
+        let fac_req = match self.scheme.build_facilitator_request(&parsed, &matched) {
+            Ok(r) => r,
             Err(err) => {
                 guard.release();
-                let mut resp = HttpResponse {
-                    status: 400,
-                    headers: vec![
-                        ("content-type".to_owned(), "application/json".to_owned()),
-                        ("cache-control".to_owned(), "private, no-store".to_owned()),
-                    ],
-                    body: wire::redacted_error_body("invalid_payment", err.message()).into_bytes(),
-                };
+                let mut resp = self.scheme_error_response(&canonical, route, err);
                 self.apply_cors(req, &mut resp);
                 return resp;
             }
         };
 
         let cred_amount = parsed.amount;
-        let fac_req = FacilitatorRequest {
-            x402_version: X402_VERSION,
-            payment_payload: payload,
-            payment_requirements: matched.requirement,
-        };
+        let payer_hint = parsed.payer_hint;
         let ctx = FlowContext {
             req,
             canonical: &canonical,
             route,
             cred_amount: &cred_amount,
+            payer_hint: payer_hint.as_deref(),
         };
 
         let mut resp = match matched.flow {
@@ -668,8 +819,10 @@ where
                 self.run_authorization_flow(ctx, fac_req, guard, handler)
                     .await
             }
-            PaymentFlow::Upfront | PaymentFlow::Escrow => {
-                self.run_upfront_flow(ctx, fac_req, guard, handler).await
+            PaymentFlow::Upfront => self.run_upfront_flow(ctx, fac_req, guard, handler).await,
+            PaymentFlow::Escrow => {
+                guard.release();
+                self.error_500("escrow flow is not yet supported on inbound routes")
             }
         };
 
@@ -681,7 +834,7 @@ where
         &self,
         ctx: FlowContext<'_>,
         fac_req: FacilitatorRequest,
-        guard: ClaimGuard<'_, R>,
+        mut guard: ClaimGuard<'_, R>,
         handler: H,
     ) -> HttpResponse
     where
@@ -690,14 +843,9 @@ where
     {
         let verify_res = match self.facilitator.verify(fac_req.clone()).await {
             Ok(v) => v,
-            Err(_) => {
+            Err(err) => {
                 guard.release();
-                return self.challenge_402(
-                    ctx.req,
-                    ctx.canonical,
-                    ctx.route,
-                    Some("facilitator verification unavailable"),
-                );
+                return self.facilitator_error_response(err);
             }
         };
 
@@ -707,7 +855,29 @@ where
                 .invalid_reason
                 .as_deref()
                 .unwrap_or("payment verification failed");
-            return self.challenge_402(ctx.req, ctx.canonical, ctx.route, Some(reason));
+            return self.challenge_402(ctx.canonical, ctx.route, Some(reason));
+        }
+
+        let verify_payer = non_empty_payer(verify_res.payer.as_deref());
+        if let Some(vp) = verify_payer {
+            if !is_valid_payer(vp) {
+                guard.release();
+                return self.challenge_402(
+                    ctx.canonical,
+                    ctx.route,
+                    Some("invalid facilitator payer"),
+                );
+            }
+            if let Some(hint) = ctx.payer_hint
+                && !wire::addresses_equal(&fac_req.payment_requirements.network, hint, vp)
+            {
+                guard.release();
+                return self.challenge_402(
+                    ctx.canonical,
+                    ctx.route,
+                    Some("verification payer mismatch"),
+                );
+            }
         }
 
         // Execute protected resource handler ONLY after verify succeeds.
@@ -721,33 +891,20 @@ where
         }
 
         let matched_req = fac_req.payment_requirements.clone();
+        guard.begin_settle();
         let settle_res = match self.facilitator.settle(fac_req).await {
             Ok(s) => s,
-            Err(_) => {
-                guard.release();
-                return self.challenge_402(
-                    ctx.req,
-                    ctx.canonical,
-                    ctx.route,
-                    Some("payment settlement unavailable"),
-                );
+            Err(err) => {
+                guard.mark_pending();
+                return self.facilitator_error_response(err);
             }
         };
 
-        if let (Some(vp), Some(sp)) = (verify_res.payer.as_deref(), settle_res.payer.as_deref())
-            && !payers_match(&matched_req.network, vp, sp)
-        {
-            guard.release();
-            return self.challenge_402(
-                ctx.req,
-                ctx.canonical,
-                ctx.route,
-                Some("settlement payer mismatch"),
-            );
-        }
-
         if let Some(failed_resp) = self.check_settle_outcome(ctx, &matched_req, &settle_res) {
-            if settle_res.error_reason.as_deref() == Some(ERR_SETTLEMENT_PENDING) {
+            if settle_res.error_reason.as_deref() == Some(ERR_SETTLEMENT_PENDING)
+                || settle_res.success
+                || !settle_res.transaction.is_empty()
+            {
                 guard.mark_pending();
             } else {
                 guard.release();
@@ -755,8 +912,40 @@ where
             return failed_resp;
         }
 
-        guard.commit(settle_res.clone());
-        self.stamp_paid_response(&mut upstream_resp, &settle_res);
+        if let Some(sp) = non_empty_payer(settle_res.payer.as_deref()) {
+            if !is_valid_payer(sp) {
+                guard.mark_pending();
+                return self.challenge_402(
+                    ctx.canonical,
+                    ctx.route,
+                    Some("invalid settlement payer"),
+                );
+            }
+            if let Some(vp) = verify_payer
+                && !wire::addresses_equal(&matched_req.network, vp, sp)
+            {
+                guard.mark_pending();
+                return self.challenge_402(
+                    ctx.canonical,
+                    ctx.route,
+                    Some("settlement payer mismatch"),
+                );
+            }
+            if let Some(hint) = ctx.payer_hint
+                && !wire::addresses_equal(&matched_req.network, hint, sp)
+            {
+                guard.mark_pending();
+                return self.challenge_402(
+                    ctx.canonical,
+                    ctx.route,
+                    Some("settlement payer mismatch"),
+                );
+            }
+        }
+
+        let receipt = self.scheme.build_receipt(&settle_res).ok();
+        guard.commit(settle_res);
+        self.stamp_paid_response_with_receipt(&mut upstream_resp, receipt);
         upstream_resp
     }
 
@@ -764,7 +953,7 @@ where
         &self,
         ctx: FlowContext<'_>,
         fac_req: FacilitatorRequest,
-        guard: ClaimGuard<'_, R>,
+        mut guard: ClaimGuard<'_, R>,
         handler: H,
     ) -> HttpResponse
     where
@@ -773,21 +962,20 @@ where
     {
         let matched_req = fac_req.payment_requirements.clone();
         // R19: settle BEFORE handler executes.
+        guard.begin_settle();
         let settle_res = match self.facilitator.settle(fac_req).await {
             Ok(s) => s,
-            Err(_) => {
-                guard.release();
-                return self.challenge_402(
-                    ctx.req,
-                    ctx.canonical,
-                    ctx.route,
-                    Some("payment settlement unavailable"),
-                );
+            Err(err) => {
+                guard.mark_pending();
+                return self.facilitator_error_response(err);
             }
         };
 
         if let Some(failed_resp) = self.check_settle_outcome(ctx, &matched_req, &settle_res) {
-            if settle_res.error_reason.as_deref() == Some(ERR_SETTLEMENT_PENDING) {
+            if settle_res.error_reason.as_deref() == Some(ERR_SETTLEMENT_PENDING)
+                || settle_res.success
+                || !settle_res.transaction.is_empty()
+            {
                 guard.mark_pending();
             } else {
                 guard.release();
@@ -795,11 +983,33 @@ where
             return failed_resp;
         }
 
-        guard.commit(settle_res.clone());
+        if let Some(sp) = non_empty_payer(settle_res.payer.as_deref()) {
+            if !is_valid_payer(sp) {
+                guard.mark_pending();
+                return self.challenge_402(
+                    ctx.canonical,
+                    ctx.route,
+                    Some("invalid settlement payer"),
+                );
+            }
+            if let Some(hint) = ctx.payer_hint
+                && !wire::addresses_equal(&matched_req.network, hint, sp)
+            {
+                guard.mark_pending();
+                return self.challenge_402(
+                    ctx.canonical,
+                    ctx.route,
+                    Some("settlement payer mismatch"),
+                );
+            }
+        }
 
-        // Execute handler; even if handler fails with 5xx, emit PAYMENT-RESPONSE with tx hash (R36).
+        let receipt = self.scheme.build_receipt(&settle_res).ok();
+        guard.commit(settle_res);
+
+        // Execute handler; even if handler fails with 5xx, emit receipt header with tx hash (R36).
         let mut upstream_resp = handler(ctx.req).await;
-        self.stamp_paid_response(&mut upstream_resp, &settle_res);
+        self.stamp_paid_response_with_receipt(&mut upstream_resp, receipt);
         upstream_resp
     }
 
@@ -820,7 +1030,7 @@ where
         } else {
             err_msg
         };
-        let mut resp = self.challenge_402(ctx.req, ctx.canonical, ctx.route, Some(reason));
+        let mut resp = self.challenge_402(ctx.canonical, ctx.route, Some(reason));
         if !settle.success
             && let Ok(receipt) = self.scheme.build_receipt(settle)
         {
@@ -829,37 +1039,79 @@ where
         Some(resp)
     }
 
-    fn stamp_paid_response(&self, resp: &mut HttpResponse, settle: &SettleResponse) {
-        if let Ok(receipt) = self.scheme.build_receipt(settle) {
+    fn stamp_paid_response_with_receipt(
+        &self,
+        resp: &mut HttpResponse,
+        receipt: Option<ReceiptHeader>,
+    ) {
+        if let Some(receipt) = receipt {
             resp.set_header(receipt.name, receipt.value);
         }
         // R17: prevent shared caches from serving paid responses to unpaid callers.
         resp.set_header("cache-control", "private, no-store");
         let vary_hdr = self.scheme.credential_header().to_ascii_uppercase();
-        if let Some(existing) = resp.header("vary").map(str::to_owned) {
-            if !existing
-                .split(',')
-                .any(|v| v.trim().eq_ignore_ascii_case(&vary_hdr))
-            {
-                resp.set_header("vary", format!("{existing}, {vary_hdr}"));
+        resp.append_vary(&vary_hdr);
+    }
+
+    fn scheme_error_response(
+        &self,
+        canonical: &str,
+        route: &RoutePolicy,
+        err: SchemeError,
+    ) -> HttpResponse {
+        match err {
+            SchemeError::MalformedCredential(msg) => self.error_400(msg),
+            SchemeError::RequirementMismatch(msg) => {
+                self.challenge_402(canonical, route, Some(msg))
             }
-        } else {
-            resp.set_header("vary", vary_hdr);
+            SchemeError::Internal(msg) => self.error_500(msg),
+        }
+    }
+
+    fn error_400(&self, msg: &str) -> HttpResponse {
+        HttpResponse {
+            status: 400,
+            headers: vec![
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("cache-control".to_owned(), "private, no-store".to_owned()),
+            ],
+            body: wire::redacted_error_body("invalid_payment", msg).into_bytes(),
+        }
+    }
+
+    fn error_500(&self, msg: &str) -> HttpResponse {
+        HttpResponse {
+            status: 500,
+            headers: vec![
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("cache-control".to_owned(), "private, no-store".to_owned()),
+            ],
+            body: wire::redacted_error_body("payment_error", msg).into_bytes(),
+        }
+    }
+
+    fn facilitator_error_response(&self, err: FacilitatorError) -> HttpResponse {
+        let (status, code, msg) = match err {
+            FacilitatorError::Unavailable(m) => (503, "facilitator_unavailable", m),
+            FacilitatorError::Protocol(m) => (502, "facilitator_error", m),
+        };
+        HttpResponse {
+            status,
+            headers: vec![
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("cache-control".to_owned(), "private, no-store".to_owned()),
+            ],
+            body: wire::redacted_error_body(code, msg).into_bytes(),
         }
     }
 
     fn challenge_402(
         &self,
-        req: &HttpRequest,
         canonical: &str,
         route: &RoutePolicy,
         reason: Option<&str>,
     ) -> HttpResponse {
-        let resource_url = build_resource_url(req, canonical, route);
-        let mut headers = vec![
-            ("content-type".to_owned(), "application/json".to_owned()),
-            ("cache-control".to_owned(), "private, no-store".to_owned()),
-        ];
+        let resource_url = build_resource_url(canonical, route);
         let challenge = self
             .scheme
             .build_challenge(&resource_url, route, reason)
@@ -867,17 +1119,23 @@ where
                 self.scheme
                     .build_challenge(&route.resource.url, route, Some("payment required"))
             });
-        if let Ok(ch) = challenge {
-            headers.push((ch.name.to_owned(), ch.value));
-        }
-        let body = wire::redacted_error_body(
-            "payment_required",
-            reason.unwrap_or("PAYMENT-SIGNATURE header is required"),
-        )
-        .into_bytes();
+        let ch = match challenge {
+            Ok(ch) => ch,
+            Err(err) => return self.error_500(err.message()),
+        };
+        let default_msg = format!(
+            "{} header is required",
+            self.scheme.credential_header().to_ascii_uppercase()
+        );
+        let body = wire::redacted_error_body("payment_required", reason.unwrap_or(&default_msg))
+            .into_bytes();
         HttpResponse {
             status: 402,
-            headers,
+            headers: vec![
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("cache-control".to_owned(), "private, no-store".to_owned()),
+                (ch.name.to_owned(), ch.value),
+            ],
             body,
         }
     }
@@ -952,16 +1210,7 @@ where
                 self.scheme.receipt_header()
             ),
         );
-        if let Some(existing) = resp.header("vary").map(str::to_owned) {
-            if !existing
-                .split(',')
-                .any(|v| v.trim().eq_ignore_ascii_case("origin"))
-            {
-                resp.set_header("vary", format!("{existing}, Origin"));
-            }
-        } else {
-            resp.set_header("vary", "Origin");
-        }
+        resp.append_vary("Origin");
     }
 }
 
@@ -971,19 +1220,27 @@ struct FlowContext<'a> {
     canonical: &'a str,
     route: &'a RoutePolicy,
     cred_amount: &'a str,
+    payer_hint: Option<&'a str>,
 }
 
-fn build_resource_url(req: &HttpRequest, canonical_path: &str, route: &RoutePolicy) -> String {
-    if !req.authority.is_empty() {
-        let scheme = if route.resource.url.starts_with("http://") {
-            "http"
-        } else {
-            "https"
-        };
-        format!("{scheme}://{}{canonical_path}", req.authority)
-    } else {
-        route.resource.url.clone()
+/// Derives the canonical resource URL from the trusted origin configured on `route.resource.url`
+/// combined with `canonical_path`, never trusting client-supplied `Host` or `:authority`.
+#[must_use]
+pub(crate) fn build_resource_url(canonical_path: &str, route: &RoutePolicy) -> String {
+    let base = &route.resource.url;
+    let rest_opt = base
+        .strip_prefix("https://")
+        .map(|r| ("https://", r))
+        .or_else(|| base.strip_prefix("http://").map(|r| ("http://", r)));
+    let Some((scheme, rest)) = rest_opt else {
+        return base.clone();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return base.clone();
     }
+    format!("{scheme}{authority}{canonical_path}")
 }
 
 /// Decision produced by outbound spend governance over an upstream HTTP 402 challenge.
@@ -1014,25 +1271,26 @@ pub fn evaluate_outbound_challenge(
     }
 
     // Prefer `authorization` flow over pre-handler settlement flows per x402 v2 section 6.1.
-    let mut ordered: Vec<&PaymentRequirements> = challenge.accepts.iter().collect();
-    ordered.sort_by_key(|req| {
-        let flow = req
-            .extra
-            .as_ref()
-            .and_then(|e| e.get("paymentFlow"))
-            .and_then(|v| v.as_str());
-        if matches!(flow, None | Some("authorization")) {
-            0u8
-        } else {
-            1u8
-        }
-    });
-
     let mut last_reason = "no upstream payment offer matched outbound policy";
-    for offer in ordered {
-        match check_single_outbound_offer(policy, offer, &offer.amount, spent_atomic) {
-            Ok(()) => return OutboundDecision::Approve(offer.clone()),
-            Err(reason) => last_reason = reason,
+    for pass in 0..2u8 {
+        for offer in &challenge.accepts {
+            let flow = offer
+                .extra
+                .as_ref()
+                .and_then(|e| e.get("paymentFlow"))
+                .and_then(|v| v.as_str());
+            let bucket = if matches!(flow, None | Some("authorization")) {
+                0u8
+            } else {
+                1u8
+            };
+            if bucket != pass {
+                continue;
+            }
+            match check_single_outbound_offer(policy, offer, &offer.amount, spent_atomic) {
+                Ok(()) => return OutboundDecision::Approve(offer.clone()),
+                Err(reason) => last_reason = reason,
+            }
         }
     }
     OutboundDecision::Deny(last_reason)
@@ -1054,13 +1312,10 @@ fn check_single_outbound_offer(
         return Err("upstream payment network is not allowlisted");
     }
     if !policy.allowed_assets.is_empty()
-        && !policy.allowed_assets.iter().any(|a| {
-            if offer.network.starts_with("eip155:") {
-                a.eq_ignore_ascii_case(&offer.asset)
-            } else {
-                a == &offer.asset
-            }
-        })
+        && !policy
+            .allowed_assets
+            .iter()
+            .any(|a| wire::addresses_equal(&offer.network, a, &offer.asset))
     {
         return Err("upstream payment asset is not allowlisted");
     }
@@ -1097,17 +1352,17 @@ pub(crate) fn verify_outbound_payload_and_charge(
     if policy.allowed_networks.is_empty() {
         return Err("no outbound networks are allowlisted");
     }
-    let signed_amount = if payload.accepted.network.starts_with("eip155:") {
-        crate::x402::validate_evm_payload_and_extract_amount(payload).map_err(|e| e.message())?
-    } else {
-        None
-    };
-    let effective_amount = match signed_amount.as_deref() {
-        Some(sa) if wire::cmp_atomic_amount(sa, &payload.accepted.amount) == Ordering::Greater => {
-            sa
-        }
-        _ => payload.accepted.amount.as_str(),
-    };
+    if !payload.accepted.network.starts_with("eip155:") {
+        return Err("outbound payment verification is only supported on eip155:* networks");
+    }
+    let signed_amount =
+        crate::x402::validate_evm_payload_and_extract_amount(payload).map_err(|e| e.message())?;
+    let effective_amount =
+        if wire::cmp_atomic_amount(&signed_amount, &payload.accepted.amount) == Ordering::Greater {
+            signed_amount.as_str()
+        } else {
+            payload.accepted.amount.as_str()
+        };
     check_single_outbound_offer(policy, &payload.accepted, effective_amount, spent_atomic)?;
     if policy.max_session_spend.is_some() {
         let amt = effective_amount

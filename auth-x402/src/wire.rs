@@ -209,9 +209,34 @@ pub fn encode_base64_json<T: Serialize>(value: &T) -> Result<String, &'static st
     Ok(codec::base64_encode(&raw))
 }
 
+/// Compares two addresses case-insensitively on EVM (`eip155:*`) networks and strictly elsewhere.
+#[must_use]
+pub(crate) fn addresses_equal(network: &str, a: &str, b: &str) -> bool {
+    if network.starts_with("eip155:") {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Validates a strict `0x`-prefixed 20-byte (40 ASCII hex digit) EVM address.
+#[must_use]
+pub(crate) fn is_valid_evm_address(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) else {
+        return false;
+    };
+    hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates a canonical non-negative base-10 integer string (`"0"` or positive without leading zeros).
+#[must_use]
+pub(crate) fn is_non_negative_atomic_int(s: &str) -> bool {
+    s == "0" || is_positive_atomic_amount(s)
+}
+
 /// Decodes a Base64 or Base64URL x402 HTTP header into raw decoded bytes.
 pub(crate) fn decode_base64_bytes(header: &str, max_len: usize) -> Result<Vec<u8>, &'static str> {
-    let trimmed = header.trim();
+    let trimmed = header.trim_matches([' ', '\t']);
     if trimmed.is_empty() || trimmed.len() > max_len {
         return Err("empty or oversized payment header");
     }
@@ -238,9 +263,9 @@ pub(crate) fn validate_http_url(
     }
     if url
         .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
     {
-        return Err("URL must not contain control or whitespace characters");
+        return Err("URL must not contain control, whitespace, or backslash characters");
     }
     let rest = url
         .strip_prefix("https://")
@@ -251,21 +276,34 @@ pub(crate) fn validate_http_url(
     if authority.is_empty() || authority.contains('@') {
         return Err("URL must have a non-empty host and no userinfo");
     }
+    let port_ok = |p: &str| {
+        !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|port| port >= 1)
+    };
     let host_ok = if let Some(after_bracket) = authority.strip_prefix('[') {
         after_bracket
             .split_once(']')
             .is_some_and(|(inner, port_part)| {
-                !inner.is_empty()
-                    && (port_part.is_empty()
-                        || port_part.strip_prefix(':').is_some_and(|p| {
-                            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
-                        }))
+                inner.parse::<std::net::Ipv6Addr>().is_ok()
+                    && (port_part.is_empty() || port_part.strip_prefix(':').is_some_and(port_ok))
             })
     } else {
-        match authority.split_once(':') {
-            Some((h, p)) => !h.is_empty() && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()),
-            None => !authority.is_empty(),
-        }
+        let (host, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let reg_name_ok = !host.is_empty()
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && !host.starts_with('-')
+            && !host.ends_with('-')
+            && !host.contains("..")
+            && !host.contains(':')
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        reg_name_ok && port_opt.is_none_or(port_ok)
     };
     if !host_ok {
         return Err("URL must have a valid host and optional numeric port");
@@ -359,6 +397,16 @@ fn is_valid_solana_pubkey(s: &str) -> bool {
 /// Validates a `ResourceInfo` object against x402 v2 section 5.1.2 constraints.
 pub fn validate_resource_info(info: &ResourceInfo) -> Result<(), &'static str> {
     validate_http_url(&info.url, true, true)?;
+    if let Some(ref desc) = info.description
+        && desc.len() > 512
+    {
+        return Err("resource.description must be at most 512 bytes");
+    }
+    if let Some(ref mime) = info.mime_type
+        && mime.len() > 128
+    {
+        return Err("resource.mimeType must be at most 128 bytes");
+    }
     if let Some(ref name) = info.service_name
         && (name.len() > 32 || !name.bytes().all(|b| (0x20..=0x7E).contains(&b)))
     {
@@ -386,6 +434,17 @@ pub fn validate_requirements(req: &PaymentRequirements) -> Result<(), &'static s
     if req.scheme.is_empty() || req.asset.is_empty() || req.pay_to.is_empty() {
         return Err("scheme, asset, and payTo must be non-empty");
     }
+    if req.scheme.len() > 64
+        || req
+            .scheme
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err("scheme must be 1..=64 bytes without whitespace or control chars");
+    }
+    if req.asset.len() > 128 || req.pay_to.len() > 128 {
+        return Err("asset and payTo must be at most 128 bytes");
+    }
     if !is_valid_caip2(&req.network) {
         return Err("network must be a valid CAIP-2 identifier");
     }
@@ -395,7 +454,32 @@ pub fn validate_requirements(req: &PaymentRequirements) -> Result<(), &'static s
     if req.max_timeout_seconds == 0 || req.max_timeout_seconds > 86_400 {
         return Err("maxTimeoutSeconds must be in 1..=86400");
     }
-    if req.scheme == "exact" && req.network.starts_with("eip155:") {
+    let mut payment_flow: Option<&str> = None;
+    let mut transfer_method: Option<&str> = None;
+    if let Some(ref extra) = req.extra {
+        if let Some(flow_val) = extra.get("paymentFlow") {
+            let flow = flow_val
+                .as_str()
+                .ok_or("extra.paymentFlow must be a string")?;
+            if !matches!(flow, "authorization" | "upfront" | "escrow") {
+                return Err("extra.paymentFlow must be authorization, upfront, or escrow");
+            }
+            payment_flow = Some(flow);
+        }
+        if let Some(method_val) = extra.get("assetTransferMethod") {
+            let method = method_val
+                .as_str()
+                .ok_or("extra.assetTransferMethod must be a non-empty string")?;
+            if method.is_empty() {
+                return Err("extra.assetTransferMethod must be a non-empty string");
+            }
+            transfer_method = Some(method);
+        }
+    }
+    if req.scheme == "exact"
+        && req.network.starts_with("eip155:")
+        && transfer_method != Some("permit2")
+    {
         let extra = req
             .extra
             .as_ref()
@@ -425,26 +509,6 @@ pub fn validate_requirements(req: &PaymentRequirements) -> Result<(), &'static s
             return Err("SVM exact extra.feePayer must be a 32-byte base58 Solana public key");
         }
     }
-    let mut payment_flow: Option<&str> = None;
-    if let Some(ref extra) = req.extra {
-        if let Some(flow_val) = extra.get("paymentFlow") {
-            let flow = flow_val
-                .as_str()
-                .ok_or("extra.paymentFlow must be a string")?;
-            if !matches!(flow, "authorization" | "upfront" | "escrow") {
-                return Err("extra.paymentFlow must be authorization, upfront, or escrow");
-            }
-            payment_flow = Some(flow);
-        }
-        if let Some(method_val) = extra.get("assetTransferMethod") {
-            let method = method_val
-                .as_str()
-                .ok_or("extra.assetTransferMethod must be a non-empty string")?;
-            if method.is_empty() {
-                return Err("extra.assetTransferMethod must be a non-empty string");
-            }
-        }
-    }
     if req.scheme == "upto"
         && req.network.starts_with("solana:")
         && !matches!(payment_flow, Some("upfront" | "escrow"))
@@ -456,12 +520,30 @@ pub fn validate_requirements(req: &PaymentRequirements) -> Result<(), &'static s
     Ok(())
 }
 
+fn is_valid_caip2_pattern(pattern: &str) -> bool {
+    if let Some(ns) = pattern.strip_suffix(":*") {
+        (3..=8).contains(&ns.len())
+            && ns
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    } else {
+        is_valid_caip2(pattern)
+    }
+}
+
 /// Validates a `SupportedResponse` from facilitator `GET /supported` (S1-S4).
 pub fn validate_supported(resp: &SupportedResponse) -> Result<(), &'static str> {
+    let mut v2_count = 0usize;
     for kind in &resp.kinds {
         if kind.x402_version == X402_VERSION {
-            if kind.scheme.is_empty() {
-                return Err("supported kind has empty scheme");
+            if kind.scheme.is_empty()
+                || kind.scheme.len() > 64
+                || kind
+                    .scheme
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err("supported kind has invalid scheme");
             }
             if !is_valid_caip2(&kind.network) {
                 return Err("v2 supported kind network is not CAIP-2");
@@ -476,6 +558,36 @@ pub fn validate_supported(resp: &SupportedResponse) -> Result<(), &'static str> 
                 if !is_valid_solana_pubkey(fp) {
                     return Err("solana exact kind extra.feePayer is not a valid pubkey");
                 }
+            }
+            v2_count += 1;
+        }
+    }
+    if v2_count == 0 {
+        return Err("supported response must declare at least one x402 v2 kind");
+    }
+    for ext in &resp.extensions {
+        if ext.is_empty()
+            || ext
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err("supported extension identifier must be non-empty without whitespace");
+        }
+    }
+    for (pattern, signers) in &resp.signers {
+        if !is_valid_caip2_pattern(pattern) {
+            return Err("supported signers key must be a valid CAIP-2 network or namespace:*");
+        }
+        if signers.is_empty() {
+            return Err("supported signers list must be non-empty");
+        }
+        for signer in signers {
+            if signer.is_empty()
+                || signer
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err("supported signer entry must be non-empty without whitespace");
             }
         }
     }

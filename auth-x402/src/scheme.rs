@@ -13,8 +13,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use busbar_plugin_sdk::json;
+
 use crate::settings::RoutePolicy;
-use crate::wire::{PaymentRequirements, SettleResponse};
+use crate::wire::{
+    FacilitatorRequest, PaymentPayload, PaymentRequirements, SettleResponse, X402_VERSION,
+};
 
 /// Resolved settlement timing model (x402 v2 section 6.1 and general HTTP 402 schemes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +164,39 @@ pub trait PaymentScheme: Send + Sync {
         route: &RoutePolicy,
         canonical_resource_url: &str,
     ) -> Result<MatchedRequirement, SchemeError>;
+
+    /// Builds the facilitator [`FacilitatorRequest`] for a verified, matched credential.
+    ///
+    /// The default implementation parses `cred.raw_json` as an x402 [`PaymentPayload`] when
+    /// compatible, and otherwise wraps the raw JSON object payload alongside `matched.requirement`
+    /// so non-x402 scheme adapters (such as MPP) do not have to fabricate an x402 envelope.
+    fn build_facilitator_request(
+        &self,
+        cred: &ParsedCredential,
+        matched: &MatchedRequirement,
+    ) -> Result<FacilitatorRequest, SchemeError> {
+        if let Ok(payment_payload) = json::parse::<PaymentPayload>(&cred.raw_json) {
+            return Ok(FacilitatorRequest {
+                x402_version: X402_VERSION,
+                payment_payload,
+                payment_requirements: matched.requirement.clone(),
+            });
+        }
+        let payload_map: json::Map = json::parse(&cred.raw_json).map_err(|_| {
+            SchemeError::MalformedCredential("payment credential JSON must be an object")
+        })?;
+        Ok(FacilitatorRequest {
+            x402_version: X402_VERSION,
+            payment_payload: PaymentPayload {
+                x402_version: X402_VERSION,
+                resource: None,
+                accepted: matched.requirement.clone(),
+                payload: payload_map,
+                extensions: None,
+            },
+            payment_requirements: matched.requirement.clone(),
+        })
+    }
 
     /// Encodes a settlement outcome into the scheme's response receipt header.
     fn build_receipt(&self, settlement: &SettleResponse) -> Result<ReceiptHeader, SchemeError>;
