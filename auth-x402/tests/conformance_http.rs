@@ -40,6 +40,7 @@ enum FaultMode {
     SettlePending,
     SettleTimeout,
     SettleEmptyTx,
+    SettleWrongNetwork,
 }
 
 struct MockFacilitator {
@@ -136,6 +137,16 @@ impl FacilitatorClient for MockFacilitator {
                 transaction: String::new(),
                 network: req.payment_requirements.network,
                 amount: None,
+                extensions: None,
+            }),
+            FaultMode::SettleWrongNetwork => Ok(SettleResponse {
+                success: true,
+                error_reason: None,
+                error_message: None,
+                payer: Some(payer),
+                transaction: TX_HASH.to_owned(),
+                network: "eip155:1".to_owned(),
+                amount: Some(req.payment_requirements.amount),
                 extensions: None,
             }),
             _ => Ok(SettleResponse {
@@ -773,4 +784,286 @@ fn outbound_spend_governance_enforces_caps_allowlists_and_flow_preference() {
         evaluate_outbound_challenge(&policy, &over_session, 50_000),
         OutboundDecision::Deny(_)
     ));
+}
+
+#[tokio::test]
+async fn round1_regression_replay_idempotency_routes_urls_non2xx_and_permit2() {
+    // 1. Distinct credentials sharing same payment-identifier are rejected; cross-route replay rejected.
+    let mut routes = default_routes();
+    routes.push(RoutePolicy {
+        path_prefix: "/paid-other".to_owned(),
+        methods: vec!["GET".to_owned(), "POST".to_owned()],
+        resource: ResourceInfo {
+            url: "http://127.0.0.1:4020/paid-other".to_owned(),
+            description: None,
+            mime_type: None,
+            service_name: None,
+            tags: None,
+            icon_url: None,
+        },
+        accepts: vec![evm_offer("10000", None)],
+    });
+    let fac = MockFacilitator::new(FaultMode::Normal);
+    let server =
+        ResourceServer::new_x402(settings_with_routes(routes), fac, MemoryReplayStore::new());
+
+    let sig1 = signed_header(
+        PAYER_A,
+        "0xidem_a",
+        "0xsig_a",
+        "10000",
+        None,
+        Some("shared-id"),
+    );
+    let ok1 = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig1.clone())],
+            },
+            |_| async {
+                HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"ok".to_vec(),
+                }
+            },
+        )
+        .await;
+    assert_eq!(ok1.status, 200);
+
+    // Different nonce/payer, same payment-identifier -> rejected 402.
+    let sig_same_id = signed_header(
+        PAYER_B,
+        "0xidem_b",
+        "0xsig_b",
+        "10000",
+        None,
+        Some("shared-id"),
+    );
+    let dup_id_resp = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig_same_id)],
+            },
+            |_| async { unreachable!("duplicate payment-identifier must not run handler") },
+        )
+        .await;
+    assert_eq!(dup_id_resp.status, 402);
+
+    // Cross-route replay of sig1 on /paid-other -> rejected 402.
+    let cross_route = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid-other".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig1)],
+            },
+            |_| async { unreachable!("cross-route replay must not run handler") },
+        )
+        .await;
+    assert_eq!(cross_route.status, 402);
+
+    // 2. Uppercase path_prefix "/PAID" canonical matching and duplicate canonical prefix rejection.
+    let upper_route = RoutePolicy {
+        path_prefix: "/PAID".to_owned(),
+        methods: vec!["GET".to_owned()],
+        resource: ResourceInfo {
+            url: "http://127.0.0.1:4020/paid".to_owned(),
+            description: None,
+            mime_type: None,
+            service_name: None,
+            tags: None,
+            icon_url: None,
+        },
+        accepts: vec![evm_offer("10000", None)],
+    };
+    let upper_settings = settings_with_routes(vec![upper_route.clone()]);
+    assert!(upper_settings.match_route("/paid").is_some());
+
+    let dup_settings = Settings {
+        routes: vec![
+            upper_route,
+            RoutePolicy {
+                path_prefix: "/paid/".to_owned(),
+                methods: vec!["GET".to_owned()],
+                resource: ResourceInfo {
+                    url: "http://127.0.0.1:4020/paid".to_owned(),
+                    description: None,
+                    mime_type: None,
+                    service_name: None,
+                    tags: None,
+                    icon_url: None,
+                },
+                accepts: vec![evm_offer("10000", None)],
+            },
+        ],
+        ..upper_settings
+    };
+    assert!(dup_settings.validate().is_err());
+
+    // 3. Mismatched resource.url host/subpath rejected with 402.
+    let bad_host_sig = signed_header(
+        PAYER_A,
+        "0xhost1",
+        "0xsighost",
+        "10000",
+        Some("http://evil.example/paid"),
+        None,
+    );
+    let bad_host_resp = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), bad_host_sig)],
+            },
+            |_| async { unreachable!("mismatched resource host must not run handler") },
+        )
+        .await;
+    assert_eq!(bad_host_resp.status, 402);
+
+    let subpath_sig = signed_header(
+        PAYER_A,
+        "0xsub1",
+        "0xsigsub",
+        "10000",
+        Some("http://127.0.0.1:4020/paid"),
+        None,
+    );
+    let subpath_resp = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid/subpath".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), subpath_sig)],
+            },
+            |_| async { unreachable!("mismatched resource subpath must not run handler") },
+        )
+        .await;
+    assert_eq!(subpath_resp.status, 402);
+
+    // 4. Non-2xx (400 / 404) handler response does NOT settle in Authorization flow.
+    for status in [400u16, 404u16] {
+        let fac_4xx = MockFacilitator::new(FaultMode::Normal);
+        let settle_4xx = Arc::clone(&fac_4xx.settle_calls);
+        let srv_4xx = ResourceServer::new_x402(
+            settings_with_routes(default_routes()),
+            fac_4xx,
+            MemoryReplayStore::new(),
+        );
+        let sig_4xx = signed_header(PAYER_A, "0x4xx", "0xsig4xx", "10000", None, None);
+        let resp_4xx = srv_4xx
+            .handle(
+                &HttpRequest {
+                    method: "GET".to_owned(),
+                    path: "/paid".to_owned(),
+                    authority: "127.0.0.1:4020".to_owned(),
+                    headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig_4xx)],
+                },
+                |_| async move {
+                    HttpResponse {
+                        status,
+                        headers: vec![],
+                        body: b"client error".to_vec(),
+                    }
+                },
+            )
+            .await;
+        assert_eq!(resp_4xx.status, status);
+        assert_eq!(
+            settle_4xx.load(Ordering::SeqCst),
+            0,
+            "must not settle on {status} handler response"
+        );
+        assert!(resp_4xx.header(HEADER_PAYMENT_RESPONSE).is_none());
+    }
+
+    // 5. permit2Authorization with decoy authorization is rejected with 400 (zero facilitator calls).
+    let fac_p2 = MockFacilitator::new(FaultMode::Normal);
+    let verify_p2 = Arc::clone(&fac_p2.verify_calls);
+    let srv_p2 = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        fac_p2,
+        MemoryReplayStore::new(),
+    );
+    let mut p2_map = json::Map::new();
+    p2_map.insert(
+        "authorization".to_owned(),
+        json::json!({
+            "from": PAYER_A,
+            "to": PAY_TO,
+            "value": "10000",
+            "nonce": "0xdecoy"
+        }),
+    );
+    p2_map.insert(
+        "permit2Authorization".to_owned(),
+        json::json!({
+            "from": PAYER_A,
+            "nonce": "1",
+            "permitted": {
+                "token": BASE_SEPOLIA_USDC,
+                "amount": "10000"
+            },
+            "spender": PAY_TO
+        }),
+    );
+    let p2_payload = PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: evm_offer("10000", None),
+        payload: p2_map,
+        extensions: None,
+    };
+    let p2_hdr = wire::encode_base64_json(&p2_payload).expect("encode");
+    let p2_resp = srv_p2
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), p2_hdr)],
+            },
+            |_| async { unreachable!("dual authorization + permit2Authorization must fail 400") },
+        )
+        .await;
+    assert_eq!(p2_resp.status, 400);
+    assert_eq!(verify_p2.load(Ordering::SeqCst), 0);
+
+    // 6. settle.network mismatch is rejected with 402 and emits no bogus PAYMENT-RESPONSE.
+    let fac_net = MockFacilitator::new(FaultMode::SettleWrongNetwork);
+    let srv_net = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        fac_net,
+        MemoryReplayStore::new(),
+    );
+    let sig_net = signed_header(PAYER_A, "0xnet1", "0xsignet", "10000", None, None);
+    let resp_net = srv_net
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig_net)],
+            },
+            |_| async {
+                HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"ok".to_vec(),
+                }
+            },
+        )
+        .await;
+    assert_eq!(resp_net.status, 402);
+    assert!(resp_net.header(HEADER_PAYMENT_RESPONSE).is_none());
 }
