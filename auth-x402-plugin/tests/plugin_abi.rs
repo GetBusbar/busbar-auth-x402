@@ -1889,3 +1889,114 @@ async fn r2_cov_verify_io_fetch_sequence_and_body_assertions() {
     assert_eq!(ans3.answer().status, Status::FAILED);
     assert_eq!(needs_500.fetches.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn r3_f02_f04_f07_open_and_verify_io_regressions() {
+    let admitted = Admitted::linked(&PLUGIN).expect("admit");
+    let assert_refused = |slot: u32, cfg: Vec<u8>, label: &str| {
+        let mut buf = vec![0u8; OUT_MAX];
+        let res = guard_fixed(slot, 1, &mut buf, |lease| {
+            admitted.open::<auth::Marker>(&TEST_HOST, cfg, 0, lease)
+        })
+        .expect("guard");
+        assert!(
+            matches!(res, OpenAnswer::Done(Status::REFUSED, None)),
+            "{label} must be refused by open"
+        );
+    };
+
+    let cosmos_cfg = json::to_vec(&json::json!({
+        "facilitator_url": "http://127.0.0.1:4021",
+        "routes": [{
+            "path_prefix": "/cosmos",
+            "resource": { "url": "https://api.example/cosmos" },
+            "accepts": [{
+                "scheme": "exact",
+                "network": "cosmos:cosmoshub-4",
+                "amount": "10000",
+                "asset": "uatom",
+                "payTo": "cosmos1example",
+                "maxTimeoutSeconds": 60
+            }]
+        }]
+    }))
+    .expect("json");
+    assert_refused(25, cosmos_cfg, "F02 unsupported CAIP-2 network");
+
+    let short_ttl_cfg = json::to_vec(&json::json!({
+        "facilitator_url": "http://127.0.0.1:4021",
+        "replay_ttl_s": 30,
+        "routes": [{
+            "path_prefix": "/paid",
+            "resource": { "url": "https://api.example/paid" },
+            "accepts": [{
+                "scheme": "exact",
+                "network": BASE_SEPOLIA,
+                "amount": "10000",
+                "asset": BASE_SEPOLIA_USDC,
+                "payTo": PAY_TO,
+                "maxTimeoutSeconds": 60,
+                "extra": { "name": "USDC", "version": "2" }
+            }]
+        }]
+    }))
+    .expect("json");
+    assert_refused(26, short_ttl_cfg, "F04 maxTimeoutSeconds > replay_ttl_s");
+
+    for (slot, methods, label) in [
+        (27, vec!["GET", "OPTIONS"], "F07 OPTIONS route method"),
+        (28, vec!["HEAD"], "F07 HEAD-only route method"),
+    ] {
+        let cfg = json::to_vec(&json::json!({
+            "facilitator_url": "http://127.0.0.1:4021",
+            "routes": [{
+                "path_prefix": "/paid",
+                "methods": methods,
+                "resource": { "url": "https://api.example/paid" },
+                "accepts": [{
+                    "scheme": "exact",
+                    "network": BASE_SEPOLIA,
+                    "amount": "10000",
+                    "asset": BASE_SEPOLIA_USDC,
+                    "payTo": PAY_TO,
+                    "maxTimeoutSeconds": 60,
+                    "extra": { "name": "USDC", "version": "2" }
+                }]
+            }]
+        }))
+        .expect("json");
+        assert_refused(slot, cfg, label);
+    }
+
+    let proxy = open_proxy(valid_config_json(None), 29);
+    let sig = signed_payment_header_with("10000", "10000", "0xopt01", PAYER, None);
+    let hdr_pair = [Pair {
+        name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+        value: busbar_plugin_sdk::types::Bytes::new(sig.as_bytes()),
+    }];
+    let opt_in = acodec::AuthIn {
+        method: "OPTIONS",
+        path: "/paid",
+        query: "",
+        authority: "api.example",
+        headers: &hdr_pair,
+        peer: "127.0.0.1",
+        tls_peer_cert: &[],
+        body: &[],
+        now_s: 1_800_000_000,
+    };
+    let mut opt_buf = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_verify_io(&mut opt_buf, &opt_in, None).expect("encode");
+    let needs = FakeNeeds::new(FetchScenario::VerifyOk);
+    let mut drv = Driver::new(&needs, make_caller(29));
+    let opt_ans = proxy.verify_io(&mut drv, opt_buf).await.expect("verify_io");
+    assert_eq!(opt_ans.answer().status, Status::REFUSED);
+    assert_eq!(
+        opt_ans.answer().fail(),
+        Some((
+            auth::BAD_CREDENTIAL,
+            "OPTIONS requests cannot carry x402 payment"
+        ))
+    );
+    assert_eq!(needs.fetches.load(Ordering::SeqCst), 0);
+}

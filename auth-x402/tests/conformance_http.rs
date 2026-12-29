@@ -1503,6 +1503,15 @@ fn r2_f07_validate_requirements_accepts_evm_exact_permit2_without_eip712_domain(
     assert!(wire::validate_requirements(&offer).is_ok());
 }
 
+fn valid_solana_tx(sig0_byte: u8, message_tail: &[u8]) -> Vec<u8> {
+    let mut tx = Vec::with_capacity(1 + 64 + 3 + message_tail.len());
+    tx.push(1);
+    tx.extend_from_slice(&[sig0_byte; 64]);
+    tx.extend_from_slice(&[1, 0, 1]);
+    tx.extend_from_slice(message_tail);
+    tx
+}
+
 #[test]
 fn r2_f08_requirement_matches_enforces_flow_transfer_method_feepayer_and_eip712() {
     use busbar_auth_x402::scheme::PaymentScheme;
@@ -1605,7 +1614,7 @@ fn r2_f08_requirement_matches_enforces_flow_transfer_method_feepayer_and_eip712(
     let mut svm_payload = json::Map::new();
     svm_payload.insert(
         "transaction".to_owned(),
-        Value::String(codec::base64_encode(b"svm-tx-bytes")),
+        Value::String(codec::base64_encode(&valid_solana_tx(0x00, b"svm-msg-1"))),
     );
     let mut svm_client_extra = json::Map::new();
     svm_client_extra.insert(
@@ -1622,7 +1631,7 @@ fn r2_f08_requirement_matches_enforces_flow_transfer_method_feepayer_and_eip712(
             asset: svm_fp.to_owned(),
             pay_to: svm_fp.to_owned(),
             max_timeout_seconds: 60,
-            extra: Some(svm_client_extra),
+            extra: Some(svm_client_extra.clone()),
         },
         payload: svm_payload,
         extensions: None,
@@ -1634,6 +1643,32 @@ fn r2_f08_requirement_matches_enforces_flow_transfer_method_feepayer_and_eip712(
             .match_requirement(&svm_cred, &svm_route, base_url)
             .is_err(),
         "omitted feePayer must not match offer declaring feePayer"
+    );
+
+    let mut bad_svm_payload = json::Map::new();
+    bad_svm_payload.insert(
+        "transaction".to_owned(),
+        Value::String(codec::base64_encode(b"svm-tx-bytes")),
+    );
+    let bad_svm_hdr = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: PaymentRequirements {
+            scheme: "upto".to_owned(),
+            network: svm_network.to_owned(),
+            amount: "10000".to_owned(),
+            asset: svm_fp.to_owned(),
+            pay_to: svm_fp.to_owned(),
+            max_timeout_seconds: 60,
+            extra: Some(svm_client_extra),
+        },
+        payload: bad_svm_payload,
+        extensions: None,
+    })
+    .expect("encode");
+    assert!(
+        scheme.parse_credential(&bad_svm_hdr).is_err(),
+        "malformed SVM transaction bytes must be rejected by parse_credential"
     );
 
     let mut wrong_domain_extra = json::Map::new();
@@ -1835,7 +1870,9 @@ fn r2_f10_replay_keys_canonicalize_permit2_nonce_and_solana_base64() {
         "leading-zero Permit2 nonce must be rejected"
     );
 
-    let svm_bytes = b"\xfb\xff\xfe\x01\x02\x03\x04\x05\x06\x07";
+    let svm_bytes = valid_solana_tx(0x00, b"\xfb\xff\xfe\x01\x02\x03\x04\x05\x06\x07");
+    let svm_mutated_feepayer_sig =
+        valid_solana_tx(0xaa, b"\xfb\xff\xfe\x01\x02\x03\x04\x05\x06\x07");
     let svm_network = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
     let svm_fp = "11111111111111111111111111111111";
     let make_svm = |tx: String| {
@@ -1861,12 +1898,19 @@ fn r2_f10_replay_keys_canonicalize_permit2_nonce_and_solana_base64() {
         .expect("encode")
     };
     let cred_std = scheme
-        .parse_credential(&make_svm(codec::base64_encode(svm_bytes)))
+        .parse_credential(&make_svm(codec::base64_encode(&svm_bytes)))
         .expect("std b64");
     let cred_url = scheme
-        .parse_credential(&make_svm(codec::base64url_encode(svm_bytes)))
+        .parse_credential(&make_svm(codec::base64url_encode(&svm_bytes)))
         .expect("url b64");
+    let cred_mutated = scheme
+        .parse_credential(&make_svm(codec::base64_encode(&svm_mutated_feepayer_sig)))
+        .expect("mutated feePayer sig b64");
     assert_eq!(cred_std.replay_material, cred_url.replay_material);
+    assert_eq!(
+        cred_std.replay_material, cred_mutated.replay_material,
+        "mutating unsigned feePayer signature slot must not change SVM replay key"
+    );
 }
 
 #[test]
@@ -2759,14 +2803,15 @@ async fn r2_c3_solana_validation_upto_flow_and_replay_blocking() {
         })
         .expect("encode")
     };
-    let raw_tx = b"\xfb\xff\xfe\x10\x20\x30\x40\x50";
+    let raw_tx = valid_solana_tx(0x00, b"\xfb\xff\xfe\x10\x20\x30\x40\x50");
+    let mutated_tx = valid_solana_tx(0xaa, b"\xfb\xff\xfe\x10\x20\x30\x40\x50");
     let first_req = HttpRequest {
         method: "GET".to_owned(),
         path: "/svm".to_owned(),
         authority: "127.0.0.1:4020".to_owned(),
         headers: vec![(
             HEADER_PAYMENT_SIGNATURE.to_owned(),
-            make_svm_hdr(codec::base64_encode(raw_tx)),
+            make_svm_hdr(codec::base64_encode(&raw_tx)),
         )],
     };
     let first = srv
@@ -2783,9 +2828,9 @@ async fn r2_c3_solana_validation_upto_flow_and_replay_blocking() {
     let replay_req = HttpRequest {
         headers: vec![(
             HEADER_PAYMENT_SIGNATURE.to_owned(),
-            make_svm_hdr(codec::base64url_encode(raw_tx)),
+            make_svm_hdr(codec::base64url_encode(&raw_tx)),
         )],
-        ..first_req
+        ..first_req.clone()
     };
     let replay = srv
         .handle(&replay_req, |_| async {
@@ -2793,6 +2838,20 @@ async fn r2_c3_solana_validation_upto_flow_and_replay_blocking() {
         })
         .await;
     assert_eq!(replay.status, 402);
+
+    let mutated_req = HttpRequest {
+        headers: vec![(
+            HEADER_PAYMENT_SIGNATURE.to_owned(),
+            make_svm_hdr(codec::base64_encode(&mutated_tx)),
+        )],
+        ..first_req
+    };
+    let mutated = srv
+        .handle(&mutated_req, |_| async {
+            unreachable!("mutated feePayer signature slot must not bypass replay guard")
+        })
+        .await;
+    assert_eq!(mutated.status, 402);
 }
 
 #[tokio::test]
@@ -2960,4 +3019,429 @@ async fn r2_c3_concurrent_replay_mutex_and_pre_settle_drop_releases_claim() {
         .await;
     assert_eq!(after.status, 200);
     assert_eq!(drop_vc.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn r3_f02_unsupported_caip2_rail_fails_closed_at_settings_and_parse() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let cosmos_offer = PaymentRequirements {
+        scheme: "exact".to_owned(),
+        network: "cosmos:cosmoshub-4".to_owned(),
+        amount: "10000".to_owned(),
+        asset: "uatom".to_owned(),
+        pay_to: "cosmos1example".to_owned(),
+        max_timeout_seconds: 60,
+        extra: None,
+    };
+    assert!(
+        wire::validate_requirements(&cosmos_offer).is_ok(),
+        "wire::validate_requirements stays CAIP-2 general per x402 v2 P3"
+    );
+
+    let settings = Settings {
+        routes: vec![RoutePolicy {
+            path_prefix: "/cosmos".to_owned(),
+            methods: vec!["GET".to_owned()],
+            resource: ResourceInfo {
+                url: "http://127.0.0.1:4020/cosmos".to_owned(),
+                description: None,
+                mime_type: None,
+                service_name: None,
+                tags: None,
+                icon_url: None,
+            },
+            accepts: vec![cosmos_offer.clone()],
+        }],
+        ..settings_with_routes(vec![])
+    };
+    assert!(
+        settings.validate().is_err(),
+        "inbound route offers must reject non-eip155/non-solana CAIP-2 networks"
+    );
+
+    let mut payload = json::Map::new();
+    payload.insert("proof".to_owned(), Value::String("abc".to_owned()));
+    let hdr = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: cosmos_offer,
+        payload,
+        extensions: None,
+    })
+    .expect("encode");
+    assert!(
+        X402V2Scheme::new().parse_credential(&hdr).is_err(),
+        "parse_credential must reject unsupported CAIP-2 networks instead of hashing raw JSON"
+    );
+}
+
+#[test]
+fn r3_f03_eip3009_nonce_rejects_decimal_bare_hex_empty_prefix_and_underscores() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let scheme = X402V2Scheme::new();
+    for bad_nonce in [
+        "16909060",
+        "016909060",
+        "01020304",
+        "deadbeef",
+        "0x",
+        "0X",
+        "0x01_02",
+    ] {
+        let hdr = signed_header(PAYER_A, bad_nonce, "0xdeadbeef", "10000", None, None);
+        assert!(
+            scheme.parse_credential(&hdr).is_err(),
+            "EIP-3009 nonce {bad_nonce:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn r3_f04_settings_rejects_max_timeout_exceeding_replay_ttl() {
+    let too_short = Settings {
+        replay_ttl_s: 30,
+        routes: default_routes(),
+        ..settings_with_routes(vec![])
+    };
+    assert!(
+        too_short.validate().is_err(),
+        "offer maxTimeoutSeconds=60 must not exceed replay_ttl_s=30"
+    );
+
+    let exact_match = Settings {
+        replay_ttl_s: 60,
+        routes: default_routes(),
+        ..settings_with_routes(vec![])
+    };
+    assert!(
+        exact_match.validate().is_ok(),
+        "offer maxTimeoutSeconds == replay_ttl_s must be accepted"
+    );
+}
+
+#[test]
+fn r3_f05_canonicalize_path_strips_query_and_fragment_before_dotdot() {
+    use busbar_auth_x402::resource::canonicalize_path;
+
+    assert_eq!(canonicalize_path("/paid?a=/../secret"), "/paid");
+    assert_eq!(canonicalize_path("/paid#a/../secret"), "/paid");
+    assert_eq!(canonicalize_path("/public/../paid?x=1"), "/paid");
+    assert_eq!(
+        canonicalize_path("/paid/item%3Fsecret"),
+        "/paid/item%3fsecret"
+    );
+    assert_eq!(canonicalize_path("/paid/%23secret"), "/paid/%23secret");
+}
+
+#[test]
+fn r3_f06_evm_accepts_eip1271_and_eip6492_smart_wallet_signatures() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let scheme = X402V2Scheme::new();
+    let safe_sig = format!("0x{}", "ab".repeat(300));
+    let eip6492_sig = format!("0x{}", "ab".repeat(2000));
+    let oversized_sig = format!("0x{}", "ab".repeat(8192));
+
+    assert!(
+        scheme
+            .parse_credential(&signed_header(
+                PAYER_A, "0xsw1", &safe_sig, "10000", None, None
+            ))
+            .is_ok(),
+        "Safe EIP-1271 multisig (602 bytes) must be accepted"
+    );
+    assert!(
+        scheme
+            .parse_credential(&signed_header(
+                PAYER_A,
+                "0xsw2",
+                &eip6492_sig,
+                "10000",
+                None,
+                None
+            ))
+            .is_ok(),
+        "EIP-6492 counterfactual signature (4002 bytes) must be accepted"
+    );
+    assert!(
+        scheme
+            .parse_credential(&signed_header(
+                PAYER_A,
+                "0xsw3",
+                &oversized_sig,
+                "10000",
+                None,
+                None
+            ))
+            .is_err(),
+        "signature exceeding 16384 bytes must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn r3_f07_options_and_head_only_routes_rejected_and_paid_head_405_omits_head_allow() {
+    for bad_methods in [
+        vec!["GET".to_owned(), "OPTIONS".to_owned()],
+        vec!["options".to_owned()],
+        vec!["HEAD".to_owned()],
+    ] {
+        let mut routes = default_routes();
+        routes[0].methods.clone_from(&bad_methods);
+        let settings = Settings {
+            routes,
+            ..settings_with_routes(vec![])
+        };
+        assert!(
+            settings.validate().is_err(),
+            "route methods {bad_methods:?} must be rejected"
+        );
+    }
+
+    let mut routes = default_routes();
+    routes[0].methods = vec!["GET".to_owned(), "HEAD".to_owned(), "POST".to_owned()];
+    let srv = ResourceServer::new_x402(
+        settings_with_routes(routes),
+        MockFacilitator::new(FaultMode::Normal),
+        MemoryReplayStore::new(),
+    );
+    let sig = signed_header(PAYER_A, "0xheadallow3", "0xsig", "10000", None, None);
+    let resp = srv
+        .handle(
+            &HttpRequest {
+                method: "HEAD".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig)],
+            },
+            |_| async { unreachable!("paid HEAD must never execute handler") },
+        )
+        .await;
+    assert_eq!(resp.status, 405);
+    assert_eq!(resp.header("allow"), Some("GET, POST"));
+}
+
+#[tokio::test]
+async fn r3_f08_replay_store_capacity_exhaustion_returns_503() {
+    use busbar_auth_x402::resource::ReplayStore;
+
+    let store = MemoryReplayStore::new();
+    for i in 0..100_000 {
+        assert!(store.claim(&format!("fill:{i}")));
+    }
+    let fac = MockFacilitator::new(FaultMode::Normal);
+    let vc = Arc::clone(&fac.verify_calls);
+    let sc = Arc::clone(&fac.settle_calls);
+    let srv = ResourceServer::new_x402(settings_with_routes(default_routes()), fac, store);
+
+    let sig = signed_header(PAYER_A, "0xcap01", "0xsig", "10000", None, None);
+    let resp = srv
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![
+                    (HEADER_PAYMENT_SIGNATURE.to_owned(), sig),
+                    ("Origin".to_owned(), "https://app.example".to_owned()),
+                ],
+            },
+            |_| async { unreachable!("full replay store must fail closed before handler") },
+        )
+        .await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.header("cache-control"), Some("private, no-store"));
+    assert_eq!(
+        resp.header("access-control-allow-origin"),
+        Some("https://app.example")
+    );
+    assert!(resp.header(HEADER_PAYMENT_REQUIRED).is_none());
+    assert_eq!(vc.load(Ordering::SeqCst), 0);
+    assert_eq!(sc.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn r3_f10_settle_rejects_contradictory_error_reason_and_whitespace_or_control_tx() {
+    struct FixedSettleFacilitator {
+        settle: SettleResponse,
+        verify_calls: Arc<AtomicUsize>,
+    }
+
+    impl FacilitatorClient for FixedSettleFacilitator {
+        async fn verify(
+            &self,
+            _req: FacilitatorRequest,
+        ) -> Result<VerifyResponse, FacilitatorError> {
+            self.verify_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(VerifyResponse {
+                is_valid: true,
+                invalid_reason: None,
+                invalid_message: None,
+                payer: Some(PAYER_A.to_owned()),
+                extensions: None,
+                extra: None,
+            })
+        }
+
+        async fn settle(
+            &self,
+            _req: FacilitatorRequest,
+        ) -> Result<SettleResponse, FacilitatorError> {
+            Ok(self.settle.clone())
+        }
+    }
+
+    let long_tx = format!("0x{}", "a".repeat(255));
+    let cases = [
+        (
+            "contradictory errorReason",
+            Some("unexpected_error".to_owned()),
+            TX_HASH.to_owned(),
+        ),
+        ("whitespace tx", None, "0xabc def".to_owned()),
+        ("control char tx", None, "0xabc\ndef".to_owned()),
+        ("oversized tx", None, long_tx),
+    ];
+    for (idx, (label, error_reason, transaction)) in cases.into_iter().enumerate() {
+        let vc = Arc::new(AtomicUsize::new(0));
+        let srv = ResourceServer::new_x402(
+            settings_with_routes(default_routes()),
+            FixedSettleFacilitator {
+                settle: SettleResponse {
+                    success: true,
+                    error_reason,
+                    error_message: None,
+                    payer: Some(PAYER_A.to_owned()),
+                    transaction,
+                    network: BASE_SEPOLIA.to_owned(),
+                    amount: Some("10000".to_owned()),
+                    extensions: None,
+                },
+                verify_calls: Arc::clone(&vc),
+            },
+            MemoryReplayStore::new(),
+        );
+        let req = HttpRequest {
+            method: "GET".to_owned(),
+            path: "/paid".to_owned(),
+            authority: "127.0.0.1:4020".to_owned(),
+            headers: vec![(
+                HEADER_PAYMENT_SIGNATURE.to_owned(),
+                signed_header(
+                    PAYER_A,
+                    &format!("0xf10n{idx}"),
+                    "0xsig",
+                    "10000",
+                    None,
+                    None,
+                ),
+            )],
+        };
+        let resp = srv
+            .handle(&req, |_| async {
+                HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"ok".to_vec(),
+                }
+            })
+            .await;
+        assert_eq!(resp.status, 402, "{label} must fail closed with 402");
+        assert!(resp.header(HEADER_PAYMENT_RESPONSE).is_none());
+        let retry = srv
+            .handle(&req, |_| async {
+                unreachable!("{label} must remain pending on retry")
+            })
+            .await;
+        assert_eq!(retry.status, 402);
+        assert_eq!(vc.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn r3_f12_replay_store_bounds_oversized_receipt_retention() {
+    use busbar_auth_x402::resource::ReplayStore;
+
+    let store = MemoryReplayStore::new();
+    let big_settle = SettleResponse {
+        success: true,
+        error_reason: None,
+        error_message: Some("x".repeat(16 * 1024)),
+        payer: Some(PAYER_A.to_owned()),
+        transaction: TX_HASH.to_owned(),
+        network: BASE_SEPOLIA.to_owned(),
+        amount: Some("10000".to_owned()),
+        extensions: None,
+    };
+    assert!(store.claim("big-receipt"));
+    store.commit("big-receipt", big_settle);
+    assert!(
+        !store.claim("big-receipt"),
+        "replay key must remain blocked even when receipt exceeds per-entry cache limit"
+    );
+    assert!(
+        store.get_committed("big-receipt").is_none(),
+        "oversized receipt must not be retained in MemoryReplayStore"
+    );
+
+    let small_settle = SettleResponse {
+        success: true,
+        error_reason: None,
+        error_message: None,
+        payer: Some(PAYER_A.to_owned()),
+        transaction: TX_HASH.to_owned(),
+        network: BASE_SEPOLIA.to_owned(),
+        amount: Some("10000".to_owned()),
+        extensions: None,
+    };
+    assert!(store.claim("small-receipt"));
+    store.commit("small-receipt", small_settle);
+    assert!(store.get_committed("small-receipt").is_some());
+}
+
+#[test]
+fn r3_f16_direct_serde_deserialize_settings_enforces_strict_validation() {
+    let base = json::json!({
+        "scheme": "x402",
+        "facilitator_url": "https://fac.example",
+        "facilitator_api_prefix": "/v2/x402",
+        "routes": [{
+            "path_prefix": "/paid",
+            "resource": { "url": "https://api.example/paid" },
+            "accepts": [{
+                "scheme": "exact",
+                "network": BASE_SEPOLIA,
+                "amount": "10000",
+                "asset": BASE_SEPOLIA_USDC,
+                "payTo": PAY_TO,
+                "maxTimeoutSeconds": 60,
+                "extra": { "name": "USDC", "version": "2" }
+            }]
+        }]
+    });
+
+    let mut bad_resource = base.clone();
+    bad_resource["routes"][0]["resource"]["unknownField"] = Value::Bool(true);
+    assert!(
+        json::parse::<Settings>(&json::to_vec(&bad_resource).expect("json")).is_err(),
+        "direct serde deserialize of Settings must reject unknown resource fields"
+    );
+
+    let mut bad_accepts = base.clone();
+    bad_accepts["routes"][0]["accepts"][0]["unknownField"] = Value::Bool(true);
+    assert!(
+        json::parse::<Settings>(&json::to_vec(&bad_accepts).expect("json")).is_err(),
+        "direct serde deserialize of Settings must reject unknown accepts fields"
+    );
+
+    let mut v1_network = base;
+    v1_network["routes"][0]["accepts"][0]["network"] = Value::String("base-sepolia".to_owned());
+    assert!(
+        json::parse::<Settings>(&json::to_vec(&v1_network).expect("json")).is_err(),
+        "direct serde deserialize of Settings must run Settings::validate()"
+    );
 }
