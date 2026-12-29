@@ -21,9 +21,9 @@ import http.server
 import json
 import os
 import pathlib
+import select
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -34,40 +34,51 @@ INSTRUMENT_COMMIT = "eb962d0ddac9806b93b3f670b6b509836ddb2b15"
 INPUTS_SCHEMA = "busbar.native-conformance-inputs/1"
 
 
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def free_port_pair() -> tuple[int, int]:
-    with (
-        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock_a,
-        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock_b,
-    ):
-        sock_a.bind(("127.0.0.1", 0))
-        sock_b.bind(("127.0.0.1", 0))
-        return int(sock_a.getsockname()[1]), int(sock_b.getsockname()[1])
-
-
-def wait_port(
-    port: int,
+def read_ready_ports(
+    proc: subprocess.Popen[str],
     timeout_s: float = 15.0,
-    proc: subprocess.Popen[str] | None = None,
-) -> None:
+) -> tuple[int, int]:
+    stdout = proc.stdout
+    if stdout is None:
+        raise RuntimeError("resource server stdout pipe unavailable")
+    fd = stdout.fileno()
+    buf = bytearray()
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        if proc is not None and proc.poll() is not None:
+        if proc.poll() is not None and not buf:
             raise RuntimeError(
-                f"resource server exited early with rc={proc.returncode} "
-                f"before binding 127.0.0.1:{port}"
+                f"resource server exited early with rc={proc.returncode} before reporting ports"
             )
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return
-        except OSError:
-            time.sleep(0.1)
-    raise RuntimeError(f"127.0.0.1:{port} did not become ready within {timeout_s}s")
+        remaining = max(0.05, min(0.5, deadline - time.monotonic()))
+        readable, _, _ = select.select([fd], [], [], remaining)
+        if readable:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"resource server exited early with rc={proc.returncode} "
+                        "before reporting ports"
+                    )
+                break
+            buf.extend(chunk)
+            if b"\n" in buf:
+                line = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+                data = json.loads(line)
+                if not isinstance(data, dict):
+                    raise RuntimeError(f"ready line is not a JSON object: {line!r}")
+                res_port = data.get("resource_port")
+                fac_port = data.get("facilitator_port")
+                if (
+                    isinstance(res_port, bool)
+                    or isinstance(fac_port, bool)
+                    or not isinstance(res_port, int)
+                    or not isinstance(fac_port, int)
+                    or not (1 <= res_port <= 65535)
+                    or not (1 <= fac_port <= 65535)
+                ):
+                    raise RuntimeError(f"invalid ready ports payload: {line!r}")
+                return res_port, fac_port
+    raise RuntimeError(f"resource server did not report bound ports within {timeout_s}s")
 
 
 def stage_instrument() -> pathlib.Path:
@@ -353,8 +364,8 @@ def run_conformance(out_dir: pathlib.Path, repo_root: pathlib.Path) -> int:
         return 1
 
     # Leg 2: Negative control (intentionally broken server MUST grade red).
-    neg_port = free_port()
-    neg_srv = http.server.ThreadingHTTPServer(("127.0.0.1", neg_port), BrokenResourceHandler)
+    neg_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BrokenResourceHandler)
+    neg_port = int(neg_srv.server_address[1])
     neg_thread = threading.Thread(target=neg_srv.serve_forever, daemon=True)
     neg_thread.start()
     try:
@@ -409,10 +420,9 @@ def run_conformance(out_dir: pathlib.Path, repo_root: pathlib.Path) -> int:
             if build_err is not None:
                 write_verdict(out_dir, "fail", True, build_err)
                 return 1
-            res_port, fac_port = free_port_pair()
             srv_env = os.environ.copy()
-            srv_env["X402_LISTEN_ADDR"] = f"127.0.0.1:{res_port}"
-            srv_env["X402_MOCK_FACILITATOR_ADDR"] = f"127.0.0.1:{fac_port}"
+            srv_env["X402_LISTEN_ADDR"] = "127.0.0.1:0"
+            srv_env["X402_MOCK_FACILITATOR_ADDR"] = "127.0.0.1:0"
             upstream_dir.mkdir(parents=True, exist_ok=True)
             stderr_log = (upstream_dir / "resource_server.stderr.log").open(
                 "w", encoding="utf-8"
@@ -431,15 +441,14 @@ def run_conformance(out_dir: pathlib.Path, repo_root: pathlib.Path) -> int:
                 ],
                 cwd=repo_root,
                 env=srv_env,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
                 stderr=stderr_log,
                 text=True,
                 start_new_session=True,
             )
+            res_port, fac_port = read_ready_ports(proc)
             res_url = f"http://127.0.0.1:{res_port}/paid"
             fac_url = f"http://127.0.0.1:{fac_port}"
-            wait_port(res_port, proc=proc)
-            wait_port(fac_port, proc=proc)
 
         res_check = run_x402conf(
             src,
@@ -476,6 +485,8 @@ def run_conformance(out_dir: pathlib.Path, repo_root: pathlib.Path) -> int:
                 except ProcessLookupError:
                     pass
                 proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
         if stderr_log is not None:
             stderr_log.close()
 
@@ -563,6 +574,12 @@ def run_conformance(out_dir: pathlib.Path, repo_root: pathlib.Path) -> int:
 
 
 def main() -> int:
+    def _handle_term(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_term)
+    signal.signal(signal.SIGHUP, _handle_term)
+
     repo_root = pathlib.Path(__file__).resolve().parents[2]
     out_dir = pathlib.Path(
         os.environ.get(

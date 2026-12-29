@@ -10,7 +10,10 @@ use std::collections::BTreeMap;
 
 use busbar_plugin_sdk::codec;
 use busbar_plugin_sdk::json::{self, Map, Value};
+use busbar_plugin_sdk::secure::SecureVec;
 use serde::{Deserialize, Serialize};
+
+use crate::scheme::PaymentFlow;
 
 /// Normative x402 protocol version implemented by this crate.
 pub const X402_VERSION: u32 = 2;
@@ -203,6 +206,56 @@ pub struct SupportedResponse {
     pub signers: BTreeMap<String, Vec<String>>,
 }
 
+/// Borrowing view of [`ResourceInfo`] for zero-clone serialization.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResourceInfoRef<'a> {
+    pub(crate) url: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mime_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) service_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tags: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) icon_url: Option<&'a str>,
+}
+
+impl<'a> ResourceInfoRef<'a> {
+    pub(crate) fn from_info(url: &'a str, info: &'a ResourceInfo) -> Self {
+        Self {
+            url,
+            description: info.description.as_deref(),
+            mime_type: info.mime_type.as_deref(),
+            service_name: info.service_name.as_deref(),
+            tags: info.tags.as_deref(),
+            icon_url: info.icon_url.as_deref(),
+        }
+    }
+}
+
+/// Borrowing view of [`PaymentRequired`] for zero-clone serialization.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PaymentRequiredRef<'a> {
+    pub(crate) x402_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<&'a str>,
+    pub(crate) resource: ResourceInfoRef<'a>,
+    pub(crate) accepts: &'a [PaymentRequirements],
+}
+
+/// Borrowing view of [`FacilitatorRequest`] for zero-clone serialization.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FacilitatorRequestRef<'a> {
+    pub(crate) x402_version: u32,
+    pub(crate) payment_payload: &'a PaymentPayload,
+    pub(crate) payment_requirements: &'a PaymentRequirements,
+}
+
 /// Encodes any x402 wire object as standard Base64 UTF-8 JSON.
 pub fn encode_base64_json<T: Serialize>(value: &T) -> Result<String, &'static str> {
     let raw = json::to_vec(value).map_err(|_| "failed to serialize x402 JSON")?;
@@ -234,8 +287,8 @@ pub(crate) fn is_non_negative_atomic_int(s: &str) -> bool {
     s == "0" || is_positive_atomic_amount(s)
 }
 
-/// Decodes a Base64 or Base64URL x402 HTTP header into raw decoded bytes.
-pub(crate) fn decode_base64_bytes(header: &str, max_len: usize) -> Result<Vec<u8>, &'static str> {
+/// Decodes a Base64 or Base64URL x402 HTTP header into raw decoded bytes without copying.
+pub(crate) fn decode_base64_bytes(header: &str, max_len: usize) -> Result<SecureVec, &'static str> {
     let trimmed = header.trim_matches([' ', '\t']);
     if trimmed.is_empty() || trimmed.len() > max_len {
         return Err("empty or oversized payment header");
@@ -248,7 +301,6 @@ pub(crate) fn decode_base64_bytes(header: &str, max_len: usize) -> Result<Vec<u8
     }
     codec::base64_decode(trimmed.as_bytes())
         .or_else(|| codec::base64url_decode(trimmed.as_bytes()))
-        .map(|v| v.as_slice().to_vec())
         .ok_or("payment header is not valid base64")
 }
 
@@ -454,27 +506,18 @@ pub fn validate_requirements(req: &PaymentRequirements) -> Result<(), &'static s
     if req.max_timeout_seconds == 0 || req.max_timeout_seconds > 86_400 {
         return Err("maxTimeoutSeconds must be in 1..=86400");
     }
-    let mut payment_flow: Option<&str> = None;
+    let payment_flow = PaymentFlow::from_extra(req.extra.as_ref())?;
     let mut transfer_method: Option<&str> = None;
-    if let Some(ref extra) = req.extra {
-        if let Some(flow_val) = extra.get("paymentFlow") {
-            let flow = flow_val
-                .as_str()
-                .ok_or("extra.paymentFlow must be a string")?;
-            if !matches!(flow, "authorization" | "upfront" | "escrow") {
-                return Err("extra.paymentFlow must be authorization, upfront, or escrow");
-            }
-            payment_flow = Some(flow);
+    if let Some(ref extra) = req.extra
+        && let Some(method_val) = extra.get("assetTransferMethod")
+    {
+        let method = method_val
+            .as_str()
+            .ok_or("extra.assetTransferMethod must be a non-empty string")?;
+        if method.is_empty() {
+            return Err("extra.assetTransferMethod must be a non-empty string");
         }
-        if let Some(method_val) = extra.get("assetTransferMethod") {
-            let method = method_val
-                .as_str()
-                .ok_or("extra.assetTransferMethod must be a non-empty string")?;
-            if method.is_empty() {
-                return Err("extra.assetTransferMethod must be a non-empty string");
-            }
-            transfer_method = Some(method);
-        }
+        transfer_method = Some(method);
     }
     if req.scheme == "exact"
         && req.network.starts_with("eip155:")
@@ -511,7 +554,7 @@ pub fn validate_requirements(req: &PaymentRequirements) -> Result<(), &'static s
     }
     if req.scheme == "upto"
         && req.network.starts_with("solana:")
-        && !matches!(payment_flow, Some("upfront" | "escrow"))
+        && !matches!(payment_flow, PaymentFlow::Upfront | PaymentFlow::Escrow)
     {
         return Err(
             "non-authorization payment flow must declare upfront or escrow in extra.paymentFlow",
@@ -594,16 +637,24 @@ pub fn validate_supported(resp: &SupportedResponse) -> Result<(), &'static str> 
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ErrorEnvelope<'a> {
+    error: ErrorDetail<'a>,
+}
+
+#[derive(Serialize)]
+struct ErrorDetail<'a> {
+    code: &'a str,
+    message: &'a str,
+}
+
 /// Formats a structured JSON error body that never echoes raw payment credentials or auth tokens
 /// (conformance check R43).
 #[must_use]
 pub fn redacted_error_body(code: &str, message: &str) -> String {
-    let payload = busbar_plugin_sdk::json::json!({
-        "error": {
-            "code": code,
-            "message": message,
-        }
-    });
+    let payload = ErrorEnvelope {
+        error: ErrorDetail { code, message },
+    };
     json::to_string(&payload).unwrap_or_else(|_| {
         r#"{"error":{"code":"payment_error","message":"payment error"}}"#.into()
     })

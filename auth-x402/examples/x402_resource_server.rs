@@ -5,11 +5,15 @@
 //! third-party `atsp-protocol/x402-conformance` runs.
 //!
 //! Environment variables:
-//! - `X402_LISTEN_ADDR` (default: `127.0.0.1:4020`): bind address for the paid resource server.
-//! - `X402_FACILITATOR_URL`: external facilitator base URL (used by `x402conf-svm probe`).
-//! - `X402_MOCK_FACILITATOR_ADDR` (optional): when set (e.g. `127.0.0.1:4021`), also serves a
-//!   conformant x402 v2 loopback facilitator (`GET /supported`, `POST /v2/x402/verify`,
-//!   `POST /v2/x402/settle`).
+//! - `X402_LISTEN_ADDR` (default: `127.0.0.1:4020`): bind address for the paid resource server
+//!   (may use port `0` for OS-assigned ephemeral binding).
+//! - `X402_FACILITATOR_URL`: external facilitator base URL (default: `http://127.0.0.1:4021`).
+//! - `X402_MOCK_FACILITATOR_ADDR` (optional): when set (e.g. `127.0.0.1:0` or `127.0.0.1:4021`),
+//!   binds synchronously before accepting and serves a conformant x402 v2 loopback facilitator
+//!   (`GET /supported`, `POST /v2/x402/verify`, `POST /v2/x402/settle`).
+//!
+//! After all sockets bind, prints one flushed JSON line to stdout:
+//! `{"resource_port":<u16>,"facilitator_port":<u16|null>}`.
 
 #![forbid(unsafe_code)]
 
@@ -19,8 +23,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use busbar_auth_x402::resource::{
-    FacilitatorClient, FacilitatorError, HttpRequest, HttpResponse, MemoryReplayStore,
-    ResourceServer,
+    DEFAULT_REPLAY_TTL_S, FacilitatorClient, FacilitatorError, HttpRequest, HttpResponse,
+    MemoryReplayStore, ResourceServer,
 };
 use busbar_auth_x402::settings::{CorsSettings, RoutePolicy, Settings};
 use busbar_auth_x402::wire::{
@@ -168,10 +172,7 @@ impl hyper::rt::Write for TokioIo {
     }
 }
 
-async fn run_mock_facilitator(addr: SocketAddr) {
-    let listener = TcpListener::bind(addr)
-        .await
-        .expect("bind mock facilitator");
+async fn run_mock_facilitator(listener: TcpListener) {
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {
         let (stream, _) = match listener.accept().await {
@@ -307,7 +308,7 @@ fn default_settings(listen: SocketAddr, facilitator_url: String) -> Settings {
         facilitator_url,
         facilitator_api_prefix: "/v2/x402".to_owned(),
         facilitator_auth_secret: None,
-        replay_ttl_s: 300,
+        replay_ttl_s: DEFAULT_REPLAY_TTL_S,
         routes: vec![RoutePolicy {
             path_prefix: "/paid".to_owned(),
             methods: vec!["GET".to_owned(), "POST".to_owned()],
@@ -344,15 +345,29 @@ async fn main() {
         .parse()
         .expect("valid X402_LISTEN_ADDR");
 
-    let facilitator_url = if let Ok(mock_addr) = std::env::var("X402_MOCK_FACILITATOR_ADDR") {
-        let addr: SocketAddr = mock_addr.parse().expect("valid X402_MOCK_FACILITATOR_ADDR");
-        tokio::spawn(run_mock_facilitator(addr));
-        format!("http://{addr}")
-    } else {
-        std::env::var("X402_FACILITATOR_URL").unwrap_or_else(|_| "http://127.0.0.1:4021".to_owned())
-    };
+    let (facilitator_url, mock_port) =
+        if let Ok(mock_addr) = std::env::var("X402_MOCK_FACILITATOR_ADDR") {
+            let addr: SocketAddr = mock_addr.parse().expect("valid X402_MOCK_FACILITATOR_ADDR");
+            let mock_listener = TcpListener::bind(addr)
+                .await
+                .expect("bind mock facilitator");
+            let mock_bound = mock_listener.local_addr().expect("mock local_addr");
+            tokio::spawn(run_mock_facilitator(mock_listener));
+            (format!("http://{mock_bound}"), Some(mock_bound.port()))
+        } else {
+            (
+                std::env::var("X402_FACILITATOR_URL")
+                    .unwrap_or_else(|_| "http://127.0.0.1:4021".to_owned()),
+                None,
+            )
+        };
 
-    let settings = default_settings(listen, facilitator_url);
+    let listener = TcpListener::bind(listen)
+        .await
+        .expect("bind resource server");
+    let listen_bound = listener.local_addr().expect("resource local_addr");
+
+    let settings = default_settings(listen_bound, facilitator_url);
     settings.validate().expect("valid default settings");
     let fac = HttpFacilitator {
         verify_url: settings.verify_url(),
@@ -364,10 +379,21 @@ async fn main() {
         MemoryReplayStore::new(),
     ));
 
-    let listener = TcpListener::bind(listen)
-        .await
-        .expect("bind resource server");
-    eprintln!("busbar-auth-x402 resource server listening on http://{listen}/paid");
+    {
+        use std::io::Write;
+        match mock_port {
+            Some(facilitator_port) => println!(
+                "{{\"resource_port\":{},\"facilitator_port\":{facilitator_port}}}",
+                listen_bound.port()
+            ),
+            None => println!(
+                "{{\"resource_port\":{},\"facilitator_port\":null}}",
+                listen_bound.port()
+            ),
+        }
+        let _ = std::io::stdout().flush();
+    }
+    eprintln!("busbar-auth-x402 resource server listening on http://{listen_bound}/paid");
 
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     loop {

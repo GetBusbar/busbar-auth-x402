@@ -140,7 +140,8 @@
         "allowed_networks": {
           "type": "array",
           "items": { "type": "string", "minLength": 5, "maxLength": 64 },
-          "default": []
+          "default": [],
+          "description": "Allowed CAIP-2 networks for outbound payments (empty denies all). Outbound payment payload verification currently supports eip155:* networks only."
         },
         "allowed_assets": {
           "type": "array",

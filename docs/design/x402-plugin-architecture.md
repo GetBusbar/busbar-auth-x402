@@ -34,14 +34,16 @@ Key wire invariants enforced by `busbar-auth-x402`:
    `PAYMENT-RESPONSE` (server -> client settlement receipt).
 2. **CAIP-2 Network IDs**: strict `^[-a-z0-9]{3,8}:[-_a-zA-Z0-9]{1,32}$` validation (e.g.
    `eip155:8453`, `eip155:84532`, `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`). V1 network names
-   are rejected.
+   are rejected. `wire::is_valid_caip2` and `wire::validate_requirements` remain general per
+   x402 v2 P3, while inbound route offers currently accept only `eip155:*` and `solana:*`.
 3. **Schemes and Flows (V2 section 6.1)**:
    - `authorization` (default): `verify -> handler -> settle -> respond`. Never settles or emits
      `PAYMENT-RESPONSE` when the protected handler returns `5xx` (conformance R36).
    - `upfront`: `settle -> handler -> respond`. Settles before handler executes and emits
      `PAYMENT-RESPONSE` naming the transaction even if the handler later returns `5xx` (R19, R36).
-   - `escrow`: pre-settle ceiling before handler; final settle after completion (explicit
-     `extra.paymentFlow` required whenever the resolved flow is non-authorization, P7).
+   - `escrow`: kept valid in `wire::validate_requirements` (requiring explicit
+     `extra.paymentFlow`, P7), while inbound routes currently refuse `escrow` with `R_CONFIG`
+     (and `ResourceServer` fails closed with HTTP 500 if bypassed).
 4. **Facilitator API (V2 section 7)**:
    - `POST <prefix>/verify` (read-only verification)
    - `POST <prefix>/settle` (state-committing settlement)
@@ -90,15 +92,17 @@ Inspecting the frozen 1.6.0 `busbar-plugin-sdk` (`auth` ABI 3 rev 2, `hook` ABI 
 
 - **Inbound verification (`M_VERIFY_IO`)**: declares `D_CARRIER("payment-signature")`, decodes and
   validates `PaymentPayload`, computes replay claim keys via `HostExt::digest_into(Hash::Sha256)`
-  (zero crypto crates in plugin dependencies), calls facilitator `/verify` or `/settle` via
-  `Need::FETCH` (`egress::PROVIDER`), resolves optional `facilitator_auth_secret` via
-  `SecretHandle`, strips `payment-signature`, attaches payer identity and audit claims, and claims
-  atomic replay via `Identity::replay`.
+  (zero crypto crates in plugin dependencies), calls facilitator `/verify` then `/settle`
+  pre-handler for `authorization` (or `/settle` for `upfront`) via `Need::FETCH`
+  (`egress::PROVIDER`), resolves optional `facilitator_auth_secret` via `SecretHandle`, strips
+  `payment-signature`, attaches payer identity and audit claims, and claims atomic replay via
+  `Identity::replay`.
 - **Facilitator discovery (`M_REFRESH`)**: fetches `GET <prefix>/supported` via `Need::FETCH` and validates
   V2 `SupportedResponse` (`kinds[]`, `extensions[]`, `signers{}`).
 - **Outbound spend governance (`M_OUTBOUND`)**: declares `D_OUTBOUND_STYLE("x402")` with
-  `Style::PER_REQUEST` and enforces per-request caps, network/asset/scheme allowlists before
-  emitting `PAYMENT-SIGNATURE`.
+  `Style::PER_REQUEST` and enforces `max_amount_per_request`, cumulative `max_session_spend`, and
+  network/asset/scheme allowlists before emitting canonicalized `PAYMENT-SIGNATURE`. Outbound
+  payload verification is currently limited to `eip155:*` networks.
 
 ### Exact minimal additive ABI extension needed for native in-engine HTTP 402 (Auth rev 3, post-1.6.0)
 

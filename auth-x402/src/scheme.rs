@@ -34,13 +34,23 @@ pub enum PaymentFlow {
 impl PaymentFlow {
     /// Parses a payment flow word from `extra.paymentFlow`.
     #[must_use]
-    pub fn from_wire(word: Option<&str>) -> Option<Self> {
+    fn from_wire(word: Option<&str>) -> Option<Self> {
         match word {
             None | Some("authorization") => Some(Self::Authorization),
             Some("upfront") => Some(Self::Upfront),
             Some("escrow") => Some(Self::Escrow),
             Some(_) => None,
         }
+    }
+
+    /// Parses `extra.paymentFlow`, defaulting to [`Self::Authorization`] when omitted.
+    pub(crate) fn from_extra(extra: Option<&json::Map>) -> Result<Self, &'static str> {
+        let Some(val) = extra.and_then(|e| e.get("paymentFlow")) else {
+            return Ok(Self::Authorization);
+        };
+        let word = val.as_str().ok_or("extra.paymentFlow must be a string")?;
+        Self::from_wire(Some(word))
+            .ok_or("extra.paymentFlow must be authorization, upfront, or escrow")
     }
 
     /// Canonical wire spelling of this payment flow.
@@ -196,6 +206,22 @@ pub trait PaymentScheme: Send + Sync {
             },
             payment_requirements: matched.requirement.clone(),
         })
+    }
+
+    /// Parses, matches, and builds the facilitator request in a single step.
+    ///
+    /// Adapters whose wire format embeds the accepted requirement directly can override this to
+    /// avoid decoding credential JSON multiple times and holding raw bytes across `.await`.
+    fn prepare_payment(
+        &self,
+        raw_header: &str,
+        route: &RoutePolicy,
+        canonical_resource_url: &str,
+    ) -> Result<(ParsedCredential, MatchedRequirement, FacilitatorRequest), SchemeError> {
+        let parsed = self.parse_credential(raw_header)?;
+        let matched = self.match_requirement(&parsed, route, canonical_resource_url)?;
+        let fac_req = self.build_facilitator_request(&parsed, &matched)?;
+        Ok((parsed, matched, fac_req))
     }
 
     /// Encodes a settlement outcome into the scheme's response receipt header.

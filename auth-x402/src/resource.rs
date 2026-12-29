@@ -18,21 +18,27 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use busbar_plugin_sdk::json;
+
 use crate::scheme::{PaymentFlow, PaymentScheme, ReceiptHeader, SchemeError};
 use crate::settings::{OutboundSettings, RoutePolicy, Settings};
 use crate::wire::{
-    self, ERR_SETTLEMENT_PENDING, FacilitatorRequest, PaymentPayload, PaymentRequired,
-    PaymentRequirements, SettleResponse, VerifyResponse, X402_VERSION,
+    self, ERR_SETTLEMENT_PENDING, FacilitatorRequest, PaymentRequired, PaymentRequirements,
+    SettleResponse, VerifyResponse, X402_VERSION,
 };
 use crate::x402::X402V2Scheme;
 
-const DEFAULT_REPLAY_TTL_S: u64 = 300;
-const DEFAULT_MAX_REPLAY_ENTRIES: usize = 100_000;
+/// Default replay-protection window in seconds.
+pub const DEFAULT_REPLAY_TTL_S: u64 = 300;
+/// Default maximum number of tracked replay entries in [`MemoryReplayStore`].
+pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 100_000;
+const MAX_SINGLE_RECEIPT_BYTES: usize = 8 * 1024;
+const DEFAULT_MAX_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Transport-neutral HTTP request fed into [`ResourceServer::handle`].
 #[derive(Clone, Debug)]
@@ -55,7 +61,7 @@ impl HttpRequest {
     }
 
     /// Returns all header values matching `name` ASCII case-insensitively.
-    pub(crate) fn header_values(&self, name: &str) -> impl Iterator<Item = &str> {
+    fn header_values(&self, name: &str) -> impl Iterator<Item = &str> {
         self.headers
             .iter()
             .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
@@ -145,6 +151,15 @@ pub trait FacilitatorClient: Send + Sync {
     ) -> impl Future<Output = Result<SettleResponse, FacilitatorError>> + Send;
 }
 
+/// Error returned by [`ReplayStore::claim_pair_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayClaimError {
+    /// One or more requested keys are already committed, pending, or in flight.
+    Conflict(&'static str),
+    /// The replay store could not accept new claims due to capacity exhaustion or lock failure.
+    Unavailable(&'static str),
+}
+
 /// Atomic replay-protection and idempotency store.
 pub trait ReplayStore: Send + Sync {
     /// Atomically reserves `key`. Returns `true` if newly reserved, `false` if already claimed.
@@ -173,6 +188,16 @@ pub trait ReplayStore: Send + Sync {
             return Err("duplicate payment-identifier already settled or in flight");
         }
         Ok(())
+    }
+    /// Atomically reserves `primary` and optional `secondary`, distinguishing replay conflicts
+    /// from store unavailability (capacity exhaustion or poisoned locks).
+    fn claim_pair_checked(
+        &self,
+        primary: &str,
+        secondary: Option<&str>,
+    ) -> Result<(), ReplayClaimError> {
+        self.claim_pair(primary, secondary)
+            .map_err(ReplayClaimError::Conflict)
     }
     /// Releases tentative claims on `primary` and optional `secondary`.
     fn release_pair(&self, primary: &str, secondary: Option<&str>) {
@@ -211,21 +236,32 @@ pub trait ReplayStore: Send + Sync {
 pub struct MemoryReplayStore {
     ttl: Duration,
     max_entries: usize,
+    max_receipt_bytes: usize,
     state: Mutex<MemoryReplayState>,
 }
 
-struct CommittedEntry {
-    response: SettleResponse,
-    expires_at: Instant,
+enum ReplayStatus {
+    InFlight,
+    Pending {
+        expires_at: Instant,
+    },
+    Committed {
+        response: Option<Arc<SettleResponse>>,
+        receipt_bytes: usize,
+        expires_at: Instant,
+    },
+}
+
+struct ReplayEntry {
+    key: Arc<str>,
+    status: ReplayStatus,
 }
 
 #[derive(Default)]
 struct MemoryReplayState {
-    in_flight: BTreeSet<String>,
-    pending: BTreeMap<String, Instant>,
-    pending_expiry: VecDeque<(Instant, String)>,
-    committed: BTreeMap<String, CommittedEntry>,
-    committed_expiry: VecDeque<(Instant, String)>,
+    entries: BTreeMap<Arc<str>, ReplayEntry>,
+    expiry: BTreeSet<(Instant, Arc<str>)>,
+    total_receipt_bytes: usize,
 }
 
 impl Default for MemoryReplayStore {
@@ -243,11 +279,22 @@ impl MemoryReplayStore {
 
     /// Creates an in-memory replay store with explicit TTL (seconds) and maximum entry capacity.
     #[must_use]
-    pub(crate) fn with_limits(ttl_s: u64, max_entries: usize) -> Self {
+    pub fn with_limits(ttl_s: u64, max_entries: usize) -> Self {
+        Self::with_receipt_budget(ttl_s, max_entries, DEFAULT_MAX_RECEIPT_BYTES)
+    }
+
+    /// Creates a key-only replay store that never retains serialized settlement receipts.
+    #[must_use]
+    pub(crate) fn key_only(ttl_s: u64, max_entries: usize) -> Self {
+        Self::with_receipt_budget(ttl_s, max_entries, 0)
+    }
+
+    fn with_receipt_budget(ttl_s: u64, max_entries: usize, max_receipt_bytes: usize) -> Self {
         let clamped_s = ttl_s.min(365 * 86_400);
         Self {
             ttl: Duration::from_secs(clamped_s),
             max_entries,
+            max_receipt_bytes,
             state: Mutex::new(MemoryReplayState::default()),
         }
     }
@@ -256,115 +303,194 @@ impl MemoryReplayStore {
         &self,
         state: &mut MemoryReplayState,
         key: &str,
-        response: SettleResponse,
+        cached: Option<(&Arc<SettleResponse>, usize)>,
         now: Instant,
     ) {
-        let was_in_flight = state.in_flight.remove(key);
-        let was_pending = state.pending.remove(key).is_some();
-        let was_committed = state.committed.contains_key(key);
-        if !was_in_flight && !was_pending && !was_committed {
-            purge_expired(state, now);
-            let total = state.in_flight.len() + state.committed.len() + state.pending.len();
-            if total >= self.max_entries {
-                return;
-            }
-        }
         let expires_at = now + self.ttl;
-        state.committed.insert(
-            key.to_owned(),
-            CommittedEntry {
+        if let Some(entry) = state.entries.get_mut(key) {
+            match entry.status {
+                ReplayStatus::InFlight => {}
+                ReplayStatus::Pending {
+                    expires_at: old_exp,
+                } => {
+                    state.expiry.remove(&(old_exp, Arc::clone(&entry.key)));
+                }
+                ReplayStatus::Committed {
+                    expires_at: old_exp,
+                    receipt_bytes: old_bytes,
+                    ..
+                } => {
+                    state.expiry.remove(&(old_exp, Arc::clone(&entry.key)));
+                    state.total_receipt_bytes = state.total_receipt_bytes.saturating_sub(old_bytes);
+                }
+            }
+            let (response, receipt_bytes) = if let Some((arc_resp, size)) = cached
+                && state.total_receipt_bytes.saturating_add(size) <= self.max_receipt_bytes
+            {
+                state.total_receipt_bytes = state.total_receipt_bytes.saturating_add(size);
+                (Some(Arc::clone(arc_resp)), size)
+            } else {
+                (None, 0)
+            };
+            let key_arc = Arc::clone(&entry.key);
+            entry.status = ReplayStatus::Committed {
                 response,
+                receipt_bytes,
                 expires_at,
+            };
+            state.expiry.insert((expires_at, key_arc));
+            return;
+        }
+        purge_expired(state, now);
+        if state.entries.len() >= self.max_entries {
+            return;
+        }
+        let (response, receipt_bytes) = if let Some((arc_resp, size)) = cached
+            && state.total_receipt_bytes.saturating_add(size) <= self.max_receipt_bytes
+        {
+            state.total_receipt_bytes = state.total_receipt_bytes.saturating_add(size);
+            (Some(Arc::clone(arc_resp)), size)
+        } else {
+            (None, 0)
+        };
+        let key_arc: Arc<str> = Arc::from(key);
+        state.expiry.insert((expires_at, Arc::clone(&key_arc)));
+        state.entries.insert(
+            Arc::clone(&key_arc),
+            ReplayEntry {
+                key: key_arc,
+                status: ReplayStatus::Committed {
+                    response,
+                    receipt_bytes,
+                    expires_at,
+                },
             },
         );
-        state
-            .committed_expiry
-            .push_back((expires_at, key.to_owned()));
     }
 
     fn mark_pending_locked(&self, state: &mut MemoryReplayState, key: &str, now: Instant) {
-        let was_in_flight = state.in_flight.remove(key);
-        let was_pending = state.pending.contains_key(key);
-        if state.committed.contains_key(key) {
+        let expires_at = now + self.ttl;
+        if let Some(entry) = state.entries.get_mut(key) {
+            match entry.status {
+                ReplayStatus::Committed { .. } => return,
+                ReplayStatus::Pending {
+                    expires_at: old_exp,
+                } => {
+                    state.expiry.remove(&(old_exp, Arc::clone(&entry.key)));
+                }
+                ReplayStatus::InFlight => {}
+            }
+            let key_arc = Arc::clone(&entry.key);
+            entry.status = ReplayStatus::Pending { expires_at };
+            state.expiry.insert((expires_at, key_arc));
             return;
         }
-        if !was_in_flight && !was_pending {
-            purge_expired(state, now);
-            let total = state.in_flight.len() + state.committed.len() + state.pending.len();
-            if total >= self.max_entries {
-                return;
-            }
+        purge_expired(state, now);
+        if state.entries.len() >= self.max_entries {
+            return;
         }
-        let expires_at = now + self.ttl;
-        state.pending.insert(key.to_owned(), expires_at);
-        state.pending_expiry.push_back((expires_at, key.to_owned()));
+        let key_arc: Arc<str> = Arc::from(key);
+        state.expiry.insert((expires_at, Arc::clone(&key_arc)));
+        state.entries.insert(
+            Arc::clone(&key_arc),
+            ReplayEntry {
+                key: key_arc,
+                status: ReplayStatus::Pending { expires_at },
+            },
+        );
+    }
+}
+
+fn estimate_receipt_bytes(resp: &SettleResponse) -> usize {
+    match json::to_vec(resp) {
+        Ok(encoded) => encoded.len(),
+        Err(_) => MAX_SINGLE_RECEIPT_BYTES.saturating_add(1),
     }
 }
 
 fn purge_expired(state: &mut MemoryReplayState, now: Instant) {
-    while let Some((exp, _)) = state.committed_expiry.front() {
+    while let Some((exp, _)) = state.expiry.first() {
         if *exp > now {
             break;
         }
-        if let Some((_, key)) = state.committed_expiry.pop_front()
-            && state
-                .committed
-                .get(&key)
-                .is_some_and(|entry| entry.expires_at <= now)
-        {
-            state.committed.remove(&key);
-        }
-    }
-    while let Some((exp, _)) = state.pending_expiry.front() {
-        if *exp > now {
+        let Some((_, key)) = state.expiry.pop_first() else {
             break;
-        }
-        if let Some((_, key)) = state.pending_expiry.pop_front()
-            && state.pending.get(&key).is_some_and(|&e| e <= now)
+        };
+        let should_remove = match state.entries.get(&key) {
+            Some(entry) => match entry.status {
+                ReplayStatus::InFlight => false,
+                ReplayStatus::Pending { expires_at }
+                | ReplayStatus::Committed { expires_at, .. } => expires_at <= now,
+            },
+            None => false,
+        };
+        if should_remove
+            && let Some(removed) = state.entries.remove(&key)
+            && let ReplayStatus::Committed { receipt_bytes, .. } = removed.status
         {
-            state.pending.remove(&key);
+            state.total_receipt_bytes = state.total_receipt_bytes.saturating_sub(receipt_bytes);
         }
     }
 }
 
 impl ReplayStore for MemoryReplayStore {
     fn claim(&self, key: &str) -> bool {
-        self.claim_pair(key, None).is_ok()
+        self.claim_pair_checked(key, None).is_ok()
     }
 
     fn claim_pair(&self, primary: &str, secondary: Option<&str>) -> Result<(), &'static str> {
+        self.claim_pair_checked(primary, secondary)
+            .map_err(|err| match err {
+                ReplayClaimError::Conflict(msg) | ReplayClaimError::Unavailable(msg) => msg,
+            })
+    }
+
+    fn claim_pair_checked(
+        &self,
+        primary: &str,
+        secondary: Option<&str>,
+    ) -> Result<(), ReplayClaimError> {
         let Ok(mut guard) = self.state.lock() else {
-            return Err("payment already used or in flight");
+            return Err(ReplayClaimError::Unavailable("replay store unavailable"));
         };
         let now = Instant::now();
         purge_expired(&mut guard, now);
-        if guard.committed.contains_key(primary)
-            || guard.pending.contains_key(primary)
-            || guard.in_flight.contains(primary)
-        {
-            return Err("payment already used or in flight");
+        if guard.entries.contains_key(primary) {
+            return Err(ReplayClaimError::Conflict(
+                "payment already used or in flight",
+            ));
         }
-        let mut needed = 1usize;
-        if let Some(sec) = secondary
-            && sec != primary
+        let sec_distinct = secondary.filter(|&s| s != primary);
+        if let Some(sec) = sec_distinct
+            && guard.entries.contains_key(sec)
         {
-            if guard.committed.contains_key(sec)
-                || guard.pending.contains_key(sec)
-                || guard.in_flight.contains(sec)
-            {
-                return Err("duplicate payment-identifier already settled or in flight");
-            }
-            needed = 2;
+            return Err(ReplayClaimError::Conflict(
+                "duplicate payment-identifier already settled or in flight",
+            ));
         }
-        let total = guard.in_flight.len() + guard.committed.len() + guard.pending.len();
-        if total.saturating_add(needed) > self.max_entries {
-            return Err("replay store capacity exceeded");
+        let needed = if sec_distinct.is_some() { 2 } else { 1 };
+        if guard.entries.len().saturating_add(needed) > self.max_entries {
+            return Err(ReplayClaimError::Unavailable(
+                "replay store capacity exceeded",
+            ));
         }
-        guard.in_flight.insert(primary.to_owned());
-        if needed == 2
-            && let Some(sec) = secondary
-        {
-            guard.in_flight.insert(sec.to_owned());
+        let p_arc: Arc<str> = Arc::from(primary);
+        guard.entries.insert(
+            Arc::clone(&p_arc),
+            ReplayEntry {
+                key: p_arc,
+                status: ReplayStatus::InFlight,
+            },
+        );
+        if let Some(sec) = sec_distinct {
+            let s_arc: Arc<str> = Arc::from(sec);
+            guard.entries.insert(
+                Arc::clone(&s_arc),
+                ReplayEntry {
+                    key: s_arc,
+                    status: ReplayStatus::InFlight,
+                },
+            );
         }
         Ok(())
     }
@@ -375,9 +501,16 @@ impl ReplayStore for MemoryReplayStore {
 
     fn release_pair(&self, primary: &str, secondary: Option<&str>) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.in_flight.remove(primary);
-            if let Some(sec) = secondary {
-                guard.in_flight.remove(sec);
+            for key in [Some(primary), secondary.filter(|&s| s != primary)]
+                .into_iter()
+                .flatten()
+            {
+                if matches!(
+                    guard.entries.get(key).map(|e| &e.status),
+                    Some(ReplayStatus::InFlight)
+                ) {
+                    guard.entries.remove(key);
+                }
             }
         }
     }
@@ -387,15 +520,24 @@ impl ReplayStore for MemoryReplayStore {
     }
 
     fn commit_pair(&self, primary: &str, secondary: Option<&str>, response: SettleResponse) {
+        let cached = if self.max_receipt_bytes == 0 {
+            None
+        } else {
+            let size = estimate_receipt_bytes(&response);
+            if size <= MAX_SINGLE_RECEIPT_BYTES && size <= self.max_receipt_bytes {
+                Some((Arc::new(response), size))
+            } else {
+                None
+            }
+        };
+        let cached_ref = cached.as_ref().map(|(arc, size)| (arc, *size));
         if let Ok(mut guard) = self.state.lock() {
             let now = Instant::now();
+            self.commit_locked(&mut guard, primary, cached_ref, now);
             if let Some(sec) = secondary
                 && sec != primary
             {
-                self.commit_locked(&mut guard, primary, response.clone(), now);
-                self.commit_locked(&mut guard, sec, response, now);
-            } else {
-                self.commit_locked(&mut guard, primary, response, now);
+                self.commit_locked(&mut guard, sec, cached_ref, now);
             }
         }
     }
@@ -419,11 +561,14 @@ impl ReplayStore for MemoryReplayStore {
     fn get_committed(&self, key: &str) -> Option<SettleResponse> {
         let guard = self.state.lock().ok()?;
         let now = Instant::now();
-        guard
-            .committed
-            .get(key)
-            .filter(|entry| entry.expires_at > now)
-            .map(|entry| entry.response.clone())
+        match guard.entries.get(key)?.status {
+            ReplayStatus::Committed {
+                ref response,
+                expires_at,
+                ..
+            } if expires_at > now => response.as_deref().cloned(),
+            _ => None,
+        }
     }
 }
 
@@ -520,6 +665,36 @@ pub(crate) fn is_valid_payer(payer: &str) -> bool {
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b':')
 }
 
+#[must_use]
+pub(crate) fn should_mark_pending(settle: &SettleResponse, reason: &str) -> bool {
+    reason == ERR_SETTLEMENT_PENDING || settle.success || !settle.transaction.is_empty()
+}
+
+pub(crate) fn validate_settlement_payer(
+    network: &str,
+    settle_payer: Option<&str>,
+    verify_payer: Option<&str>,
+    payer_hint: Option<&str>,
+) -> Result<(), &'static str> {
+    let Some(sp) = settle_payer else {
+        return Ok(());
+    };
+    if !is_valid_payer(sp) {
+        return Err("invalid settlement payer");
+    }
+    if let Some(vp) = verify_payer
+        && !wire::addresses_equal(network, vp, sp)
+    {
+        return Err("settlement payer mismatch");
+    }
+    if let Some(hint) = payer_hint
+        && !wire::addresses_equal(network, hint, sp)
+    {
+        return Err("settlement payer mismatch");
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_settle_response(
     settle: &SettleResponse,
     matched_req: &PaymentRequirements,
@@ -530,6 +705,21 @@ pub(crate) fn validate_settle_response(
     }
     if !settle.success || settle.transaction.is_empty() {
         return Err("payment settlement failed");
+    }
+    if settle
+        .error_reason
+        .as_deref()
+        .is_some_and(|reason| !reason.is_empty())
+    {
+        return Err("settlement succeeded with contradictory errorReason");
+    }
+    if settle.transaction.len() > 256
+        || settle
+            .transaction
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err("settlement transaction identifier is invalid");
     }
     if settle.network != matched_req.network {
         return Err("settlement network mismatch");
@@ -556,11 +746,23 @@ pub(crate) fn validate_settle_response(
 
 /// Canonicalizes an HTTP request path to defeat alternate-spelling paywall bypasses (R40/R41).
 ///
-/// Decodes percent-encoded ASCII bytes, collapses repeated slashes, resolves `.` segments, removes
-/// trailing slashes (except `/`), and lowercases ASCII characters for route matching.
+/// Strips raw `?` query and `#` fragment suffixes before percent-decoding unreserved ASCII and
+/// `/` bytes (leaving encoded delimiters such as `%3F`, `%23`, and `%20` encoded), collapses
+/// repeated slashes, resolves `.` and `..` segments, removes trailing slashes (except `/`), and
+/// lowercases ASCII characters for route matching.
 #[must_use]
 pub fn canonicalize_path(raw: &str) -> String {
-    let decoded = percent_decode_ascii(raw);
+    canonicalize_path_cow(raw).into_owned()
+}
+
+/// Zero-allocation variant of [`canonicalize_path`] borrowing `raw` when already canonical.
+#[must_use]
+pub(crate) fn canonicalize_path_cow(raw: &str) -> Cow<'_, str> {
+    let path_only = raw.split(['?', '#']).next().unwrap_or(raw);
+    if crate::settings::is_already_canonical_path(path_only) {
+        return Cow::Borrowed(path_only);
+    }
+    let decoded = percent_decode_ascii(path_only);
     let mut parts: Vec<&str> = Vec::new();
     for seg in decoded.split('/') {
         if seg.is_empty() || seg == "." {
@@ -573,7 +775,7 @@ pub fn canonicalize_path(raw: &str) -> String {
         parts.push(seg);
     }
     if parts.is_empty() {
-        return "/".to_owned();
+        return Cow::Borrowed("/");
     }
     let mut out = String::with_capacity(decoded.len() + 1);
     for seg in parts {
@@ -582,7 +784,7 @@ pub fn canonicalize_path(raw: &str) -> String {
             out.push(ch.to_ascii_lowercase());
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn percent_decode_ascii(input: &str) -> Cow<'_, str> {
@@ -672,7 +874,7 @@ where
         Fut: Future<Output = HttpResponse>,
     {
         let is_head = req.method.eq_ignore_ascii_case("HEAD");
-        let canonical = canonicalize_path(&req.path);
+        let canonical = canonicalize_path_cow(&req.path);
         let Some(route_idx) =
             crate::settings::match_precomputed_route(&self.route_prefixes, &canonical)
         else {
@@ -705,23 +907,29 @@ where
             return resp;
         }
 
-        let missing_cred_msg = format!(
-            "{} header is required",
-            cred_header_name.to_ascii_uppercase()
-        );
-
         // R16 / R16a: unpaid HEAD returns 402 + challenge header with empty body; paid HEAD never settles.
         if is_head {
             let mut resp = if raw_cred.is_some() {
+                let allow = route
+                    .methods
+                    .iter()
+                    .filter(|m| !m.eq_ignore_ascii_case("HEAD"))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 HttpResponse {
                     status: 405,
                     headers: vec![
-                        ("allow".to_owned(), route.methods.join(", ")),
+                        ("allow".to_owned(), allow),
                         ("cache-control".to_owned(), "private, no-store".to_owned()),
                     ],
                     body: Vec::new(),
                 }
             } else {
+                let missing_cred_msg = format!(
+                    "{} header is required",
+                    cred_header_name.to_ascii_uppercase()
+                );
                 let mut challenge_resp =
                     self.challenge_402(&canonical, route, Some(&missing_cred_msg));
                 challenge_resp.body.clear();
@@ -750,66 +958,70 @@ where
         }
 
         let Some(raw_header) = raw_cred else {
+            let missing_cred_msg = format!(
+                "{} header is required",
+                cred_header_name.to_ascii_uppercase()
+            );
             let mut resp = self.challenge_402(&canonical, route, Some(&missing_cred_msg));
             self.apply_cors(req, &mut resp);
             return resp;
         };
 
-        // Parse & structurally validate before any facilitator call (R24).
-        let parsed = match self.scheme.parse_credential(raw_header) {
-            Ok(p) => p,
-            Err(err) => {
-                let mut resp = self.scheme_error_response(&canonical, route, err);
-                self.apply_cors(req, &mut resp);
-                return resp;
-            }
-        };
-
+        // Parse, match, and build facilitator request in one pass before any facilitator call (R24).
         let resource_url = build_resource_url(&canonical, route);
-        let matched = match self.scheme.match_requirement(&parsed, route, &resource_url) {
-            Ok(m) => m,
-            Err(err) => {
-                let mut resp = self.scheme_error_response(&canonical, route, err);
-                self.apply_cors(req, &mut resp);
-                return resp;
-            }
+        let (matched, fac_req, replay_key, idemp_key, cred_amount, payer_hint) = {
+            let (parsed, matched, fac_req) =
+                match self
+                    .scheme
+                    .prepare_payment(raw_header, route, &resource_url)
+                {
+                    Ok(triple) => triple,
+                    Err(err) => {
+                        let mut resp = self.scheme_error_response(&canonical, route, err);
+                        self.apply_cors(req, &mut resp);
+                        return resp;
+                    }
+                };
+            let replay_key = build_replay_key(
+                self.scheme.id(),
+                &matched.requirement.network,
+                &parsed.replay_material,
+            );
+            let idemp_key = parsed
+                .idempotency_id
+                .as_deref()
+                .map(|id| build_idempotency_key(&matched.requirement.network, id));
+            (
+                matched,
+                fac_req,
+                replay_key,
+                idemp_key,
+                parsed.amount,
+                parsed.payer_hint,
+            )
         };
-
-        let replay_key = build_replay_key(
-            self.scheme.id(),
-            &matched.requirement.network,
-            &parsed.replay_material,
-        );
-        let idemp_key = parsed
-            .idempotency_id
-            .as_deref()
-            .map(|id| build_idempotency_key(&matched.requirement.network, id));
 
         // Reserve replay and idempotency keys atomically BEFORE verification/settlement.
-        if let Err(reason) = self.replay.claim_pair(&replay_key, idemp_key.as_deref()) {
-            let mut resp = self.challenge_402(&canonical, route, Some(reason));
+        if let Err(err) = self
+            .replay
+            .claim_pair_checked(&replay_key, idemp_key.as_deref())
+        {
+            let mut resp = match err {
+                ReplayClaimError::Conflict(reason) => {
+                    self.challenge_402(&canonical, route, Some(reason))
+                }
+                ReplayClaimError::Unavailable(reason) => self.error_503(reason),
+            };
             self.apply_cors(req, &mut resp);
             return resp;
         }
 
         let guard = ClaimGuard::new(&self.replay, replay_key, idemp_key);
-
-        let fac_req = match self.scheme.build_facilitator_request(&parsed, &matched) {
-            Ok(r) => r,
-            Err(err) => {
-                guard.release();
-                let mut resp = self.scheme_error_response(&canonical, route, err);
-                self.apply_cors(req, &mut resp);
-                return resp;
-            }
-        };
-
-        let cred_amount = parsed.amount;
-        let payer_hint = parsed.payer_hint;
         let ctx = FlowContext {
             req,
             canonical: &canonical,
             route,
+            matched_req: &matched.requirement,
             cred_amount: &cred_amount,
             payer_hint: payer_hint.as_deref(),
         };
@@ -834,7 +1046,7 @@ where
         &self,
         ctx: FlowContext<'_>,
         fac_req: FacilitatorRequest,
-        mut guard: ClaimGuard<'_, R>,
+        guard: ClaimGuard<'_, R>,
         handler: H,
     ) -> HttpResponse
     where
@@ -869,7 +1081,7 @@ where
                 );
             }
             if let Some(hint) = ctx.payer_hint
-                && !wire::addresses_equal(&fac_req.payment_requirements.network, hint, vp)
+                && !wire::addresses_equal(&ctx.matched_req.network, hint, vp)
             {
                 guard.release();
                 return self.challenge_402(
@@ -890,61 +1102,13 @@ where
             return upstream_resp;
         }
 
-        let matched_req = fac_req.payment_requirements.clone();
-        guard.begin_settle();
-        let settle_res = match self.facilitator.settle(fac_req).await {
-            Ok(s) => s,
-            Err(err) => {
-                guard.mark_pending();
-                return self.facilitator_error_response(err);
-            }
+        let receipt = match self
+            .settle_and_commit(ctx, fac_req, verify_payer, guard)
+            .await
+        {
+            Ok(r) => r,
+            Err(resp) => return resp,
         };
-
-        if let Some(failed_resp) = self.check_settle_outcome(ctx, &matched_req, &settle_res) {
-            if settle_res.error_reason.as_deref() == Some(ERR_SETTLEMENT_PENDING)
-                || settle_res.success
-                || !settle_res.transaction.is_empty()
-            {
-                guard.mark_pending();
-            } else {
-                guard.release();
-            }
-            return failed_resp;
-        }
-
-        if let Some(sp) = non_empty_payer(settle_res.payer.as_deref()) {
-            if !is_valid_payer(sp) {
-                guard.mark_pending();
-                return self.challenge_402(
-                    ctx.canonical,
-                    ctx.route,
-                    Some("invalid settlement payer"),
-                );
-            }
-            if let Some(vp) = verify_payer
-                && !wire::addresses_equal(&matched_req.network, vp, sp)
-            {
-                guard.mark_pending();
-                return self.challenge_402(
-                    ctx.canonical,
-                    ctx.route,
-                    Some("settlement payer mismatch"),
-                );
-            }
-            if let Some(hint) = ctx.payer_hint
-                && !wire::addresses_equal(&matched_req.network, hint, sp)
-            {
-                guard.mark_pending();
-                return self.challenge_402(
-                    ctx.canonical,
-                    ctx.route,
-                    Some("settlement payer mismatch"),
-                );
-            }
-        }
-
-        let receipt = self.scheme.build_receipt(&settle_res).ok();
-        guard.commit(settle_res);
         self.stamp_paid_response_with_receipt(&mut upstream_resp, receipt);
         upstream_resp
     }
@@ -953,59 +1117,18 @@ where
         &self,
         ctx: FlowContext<'_>,
         fac_req: FacilitatorRequest,
-        mut guard: ClaimGuard<'_, R>,
+        guard: ClaimGuard<'_, R>,
         handler: H,
     ) -> HttpResponse
     where
         H: FnOnce(&HttpRequest) -> Fut,
         Fut: Future<Output = HttpResponse>,
     {
-        let matched_req = fac_req.payment_requirements.clone();
         // R19: settle BEFORE handler executes.
-        guard.begin_settle();
-        let settle_res = match self.facilitator.settle(fac_req).await {
-            Ok(s) => s,
-            Err(err) => {
-                guard.mark_pending();
-                return self.facilitator_error_response(err);
-            }
+        let receipt = match self.settle_and_commit(ctx, fac_req, None, guard).await {
+            Ok(r) => r,
+            Err(resp) => return resp,
         };
-
-        if let Some(failed_resp) = self.check_settle_outcome(ctx, &matched_req, &settle_res) {
-            if settle_res.error_reason.as_deref() == Some(ERR_SETTLEMENT_PENDING)
-                || settle_res.success
-                || !settle_res.transaction.is_empty()
-            {
-                guard.mark_pending();
-            } else {
-                guard.release();
-            }
-            return failed_resp;
-        }
-
-        if let Some(sp) = non_empty_payer(settle_res.payer.as_deref()) {
-            if !is_valid_payer(sp) {
-                guard.mark_pending();
-                return self.challenge_402(
-                    ctx.canonical,
-                    ctx.route,
-                    Some("invalid settlement payer"),
-                );
-            }
-            if let Some(hint) = ctx.payer_hint
-                && !wire::addresses_equal(&matched_req.network, hint, sp)
-            {
-                guard.mark_pending();
-                return self.challenge_402(
-                    ctx.canonical,
-                    ctx.route,
-                    Some("settlement payer mismatch"),
-                );
-            }
-        }
-
-        let receipt = self.scheme.build_receipt(&settle_res).ok();
-        guard.commit(settle_res);
 
         // Execute handler; even if handler fails with 5xx, emit receipt header with tx hash (R36).
         let mut upstream_resp = handler(ctx.req).await;
@@ -1013,16 +1136,55 @@ where
         upstream_resp
     }
 
-    fn check_settle_outcome(
+    async fn settle_and_commit(
         &self,
         ctx: FlowContext<'_>,
-        matched_req: &PaymentRequirements,
-        settle: &SettleResponse,
-    ) -> Option<HttpResponse> {
-        let err_msg = match validate_settle_response(settle, matched_req, ctx.cred_amount) {
-            Ok(()) => return None,
-            Err(msg) => msg,
+        fac_req: FacilitatorRequest,
+        verify_payer: Option<&str>,
+        mut guard: ClaimGuard<'_, R>,
+    ) -> Result<Option<ReceiptHeader>, HttpResponse> {
+        guard.begin_settle();
+        let settle_res = match self.facilitator.settle(fac_req).await {
+            Ok(s) => s,
+            Err(err) => {
+                guard.mark_pending();
+                return Err(self.facilitator_error_response(err));
+            }
         };
+
+        if let Err(err_msg) =
+            validate_settle_response(&settle_res, ctx.matched_req, ctx.cred_amount)
+        {
+            if should_mark_pending(&settle_res, err_msg) {
+                guard.mark_pending();
+            } else {
+                guard.release();
+            }
+            return Err(self.build_failed_settle_response(ctx, &settle_res, err_msg));
+        }
+
+        let settle_payer = non_empty_payer(settle_res.payer.as_deref());
+        if let Err(reason) = validate_settlement_payer(
+            &ctx.matched_req.network,
+            settle_payer,
+            verify_payer,
+            ctx.payer_hint,
+        ) {
+            guard.mark_pending();
+            return Err(self.challenge_402(ctx.canonical, ctx.route, Some(reason)));
+        }
+
+        let receipt = self.scheme.build_receipt(&settle_res).ok();
+        guard.commit(settle_res);
+        Ok(receipt)
+    }
+
+    fn build_failed_settle_response(
+        &self,
+        ctx: FlowContext<'_>,
+        settle: &SettleResponse,
+        err_msg: &'static str,
+    ) -> HttpResponse {
         let reason = if err_msg == ERR_SETTLEMENT_PENDING {
             ERR_SETTLEMENT_PENDING
         } else if !settle.success {
@@ -1036,7 +1198,7 @@ where
         {
             resp.set_header(receipt.name, receipt.value);
         }
-        Some(resp)
+        resp
     }
 
     fn stamp_paid_response_with_receipt(
@@ -1090,6 +1252,17 @@ where
         }
     }
 
+    fn error_503(&self, msg: &str) -> HttpResponse {
+        HttpResponse {
+            status: 503,
+            headers: vec![
+                ("content-type".to_owned(), "application/json".to_owned()),
+                ("cache-control".to_owned(), "private, no-store".to_owned()),
+            ],
+            body: wire::redacted_error_body("replay_store_unavailable", msg).into_bytes(),
+        }
+    }
+
     fn facilitator_error_response(&self, err: FacilitatorError) -> HttpResponse {
         let (status, code, msg) = match err {
             FacilitatorError::Unavailable(m) => (503, "facilitator_unavailable", m),
@@ -1123,12 +1296,18 @@ where
             Ok(ch) => ch,
             Err(err) => return self.error_500(err.message()),
         };
-        let default_msg = format!(
-            "{} header is required",
-            self.scheme.credential_header().to_ascii_uppercase()
-        );
-        let body = wire::redacted_error_body("payment_required", reason.unwrap_or(&default_msg))
-            .into_bytes();
+        let default_msg;
+        let msg = match reason {
+            Some(r) => r,
+            None => {
+                default_msg = format!(
+                    "{} header is required",
+                    self.scheme.credential_header().to_ascii_uppercase()
+                );
+                &default_msg
+            }
+        };
+        let body = wire::redacted_error_body("payment_required", msg).into_bytes();
         HttpResponse {
             status: 402,
             headers: vec![
@@ -1219,6 +1398,7 @@ struct FlowContext<'a> {
     req: &'a HttpRequest,
     canonical: &'a str,
     route: &'a RoutePolicy,
+    matched_req: &'a PaymentRequirements,
     cred_amount: &'a str,
     payer_hint: Option<&'a str>,
 }
@@ -1271,15 +1451,12 @@ pub fn evaluate_outbound_challenge(
     }
 
     // Prefer `authorization` flow over pre-handler settlement flows per x402 v2 section 6.1.
+    let max_session_spend = policy.max_session_spend.as_deref().map(str::parse::<u128>);
     let mut last_reason = "no upstream payment offer matched outbound policy";
     for pass in 0..2u8 {
         for offer in &challenge.accepts {
-            let flow = offer
-                .extra
-                .as_ref()
-                .and_then(|e| e.get("paymentFlow"))
-                .and_then(|v| v.as_str());
-            let bucket = if matches!(flow, None | Some("authorization")) {
+            let flow = PaymentFlow::from_extra(offer.extra.as_ref());
+            let bucket = if matches!(flow, Ok(PaymentFlow::Authorization)) {
                 0u8
             } else {
                 1u8
@@ -1287,7 +1464,19 @@ pub fn evaluate_outbound_challenge(
             if bucket != pass {
                 continue;
             }
-            match check_single_outbound_offer(policy, offer, &offer.amount, spent_atomic) {
+            if wire::validate_requirements(offer).is_err() {
+                last_reason = "upstream offer failed requirement validation";
+                continue;
+            }
+            let session_cap = match max_session_spend {
+                Some(Ok(cap)) => Some(cap),
+                Some(Err(_)) => {
+                    last_reason = "outbound max_session_spend exceeds u128 budget meter";
+                    continue;
+                }
+                None => None,
+            };
+            match check_outbound_policy(policy, offer, &offer.amount, session_cap, spent_atomic) {
                 Ok(()) => return OutboundDecision::Approve(offer.clone()),
                 Err(reason) => last_reason = reason,
             }
@@ -1296,15 +1485,13 @@ pub fn evaluate_outbound_challenge(
     OutboundDecision::Deny(last_reason)
 }
 
-fn check_single_outbound_offer(
+pub(crate) fn check_outbound_policy(
     policy: &OutboundSettings,
     offer: &PaymentRequirements,
     effective_amount: &str,
+    max_session_spend: Option<u128>,
     spent_atomic: u128,
 ) -> Result<(), &'static str> {
-    if wire::validate_requirements(offer).is_err() {
-        return Err("upstream offer failed requirement validation");
-    }
     if !policy.allowed_schemes.iter().any(|s| s == &offer.scheme) {
         return Err("upstream payment scheme is not allowlisted");
     }
@@ -1324,12 +1511,9 @@ fn check_single_outbound_offer(
     {
         return Err("upstream payment amount exceeds max_amount_per_request");
     }
-    if let Some(ref session_cap) = policy.max_session_spend {
+    if let Some(cap_amt) = max_session_spend {
         let Ok(req_amt) = effective_amount.parse::<u128>() else {
             return Err("upstream payment amount exceeds u128 budget meter");
-        };
-        let Ok(cap_amt) = session_cap.parse::<u128>() else {
-            return Err("outbound max_session_spend exceeds u128 budget meter");
         };
         if spent_atomic
             .checked_add(req_amt)
@@ -1339,37 +1523,4 @@ fn check_single_outbound_offer(
         }
     }
     Ok(())
-}
-
-pub(crate) fn verify_outbound_payload_and_charge(
-    policy: &OutboundSettings,
-    payload: &PaymentPayload,
-    spent_atomic: u128,
-) -> Result<Option<u128>, &'static str> {
-    if payload.x402_version != X402_VERSION {
-        return Err("unsupported upstream x402Version");
-    }
-    if policy.allowed_networks.is_empty() {
-        return Err("no outbound networks are allowlisted");
-    }
-    if !payload.accepted.network.starts_with("eip155:") {
-        return Err("outbound payment verification is only supported on eip155:* networks");
-    }
-    let signed_amount =
-        crate::x402::validate_evm_payload_and_extract_amount(payload).map_err(|e| e.message())?;
-    let effective_amount =
-        if wire::cmp_atomic_amount(&signed_amount, &payload.accepted.amount) == Ordering::Greater {
-            signed_amount.as_str()
-        } else {
-            payload.accepted.amount.as_str()
-        };
-    check_single_outbound_offer(policy, &payload.accepted, effective_amount, spent_atomic)?;
-    if policy.max_session_spend.is_some() {
-        let amt = effective_amount
-            .parse::<u128>()
-            .map_err(|_| "upstream payment amount exceeds u128 budget meter")?;
-        Ok(Some(amt))
-    } else {
-        Ok(None)
-    }
 }
