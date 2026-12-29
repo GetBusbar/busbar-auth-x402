@@ -112,7 +112,7 @@ pub struct Settings {
     pub scheme: String,
     /// Base HTTP/HTTPS URL of the x402 facilitator.
     pub facilitator_url: String,
-    /// Path prefix for `/verify` and `/settle` (default: `"/v2/x402"`, may be `""`).
+    /// Path prefix for `/verify`, `/settle`, and `/supported` (default: `"/v2/x402"`, may be `""`).
     pub facilitator_api_prefix: String,
     /// Optional secret handle for facilitator `Authorization` header.
     pub facilitator_auth_secret: Option<SecretRef>,

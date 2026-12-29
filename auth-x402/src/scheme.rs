@@ -106,6 +106,9 @@ pub struct ParsedCredential {
     /// Optional idempotency identifier (e.g. x402 `payment-identifier` extension).
     pub idempotency_id: Option<String>,
     /// Opaque serialized credential bytes preserved for scheme-specific verification/settlement.
+    ///
+    /// Implementations of [`PaymentScheme::prepare_payment`] may leave this empty because the
+    /// [`FacilitatorRequest`] has already been built.
     pub raw_json: Vec<u8>,
 }
 
@@ -212,6 +215,9 @@ pub trait PaymentScheme: Send + Sync {
     ///
     /// Adapters whose wire format embeds the accepted requirement directly can override this to
     /// avoid decoding credential JSON multiple times and holding raw bytes across `.await`.
+    /// The returned [`ParsedCredential::raw_json`] may be empty because the [`FacilitatorRequest`]
+    /// has already been built; callers must not pass that stripped credential back into
+    /// [`Self::match_requirement`] or [`Self::build_facilitator_request`].
     fn prepare_payment(
         &self,
         raw_header: &str,

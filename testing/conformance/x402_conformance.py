@@ -412,6 +412,14 @@ def run_conformance(out_dir: pathlib.Path, repo_root: pathlib.Path) -> int:
     proc: subprocess.Popen[str] | None = None
     stderr_log = None
     try:
+        if bool(pre_res_url) != bool(pre_fac_url):
+            write_verdict(
+                out_dir,
+                "fail",
+                True,
+                "X402_RESOURCE_URL and X402_FACILITATOR_URL must both be set or both unset",
+            )
+            return 1
         if pre_res_url and pre_fac_url:
             res_url = pre_res_url
             fac_url = pre_fac_url

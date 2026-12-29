@@ -51,6 +51,14 @@ const CONN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 256;
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct HttpFacilitator {
     verify_url: String,
     settle_url: String,
@@ -75,9 +83,9 @@ impl HttpFacilitator {
             let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
                 .await
                 .map_err(|_| FacilitatorError::Unavailable("handshake failed"))?;
-            tokio::spawn(async move {
+            let _conn_guard = AbortOnDrop(tokio::spawn(async move {
                 let _ = conn.await;
-            });
+            }));
 
             let req = Request::builder()
                 .method(Method::POST)

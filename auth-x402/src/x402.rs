@@ -288,6 +288,7 @@ impl PaymentScheme for X402V2Scheme {
             resource_url: parsed.payload.resource.as_ref().map(|r| r.url.clone()),
             replay_material: parsed.replay_material,
             idempotency_id: parsed.idempotency_id,
+            // FacilitatorRequest is already built; raw_json is intentionally omitted.
             raw_json: Vec::new(),
         };
         let fac_req = FacilitatorRequest {
@@ -581,35 +582,62 @@ fn parse_evm_payload(payload: &PaymentPayload) -> Result<EvmPayloadDetails, Sche
     ))
 }
 
-fn extract_solana_message_bytes(decoded: &[u8]) -> Result<&[u8], SchemeError> {
+fn read_compact_u16(bytes: &[u8], cursor: &mut usize) -> Result<usize, SchemeError> {
     // Solana compact-u16 (short_vec) encodes lengths in 1..=3 little-endian 7-bit bytes.
-    let mut sig_count = 0usize;
-    let mut header_len = 0usize;
+    let mut value = 0usize;
+    let mut len = 0usize;
     for i in 0..3 {
-        let &byte = decoded.get(i).ok_or(SchemeError::MalformedCredential(
+        let idx = cursor
+            .checked_add(i)
+            .ok_or(SchemeError::MalformedCredential(
+                "SVM transaction offset overflows",
+            ))?;
+        let &byte = bytes.get(idx).ok_or(SchemeError::MalformedCredential(
             "SVM transaction is truncated",
         ))?;
         if i == 2 && byte > 3 {
             return Err(SchemeError::MalformedCredential(
-                "SVM signature count exceeds compact-u16 range",
+                "SVM compact-u16 exceeds range",
             ));
         }
         if i > 0 && byte == 0 {
             return Err(SchemeError::MalformedCredential(
-                "SVM signature count uses non-canonical compact-u16 encoding",
+                "SVM uses non-canonical compact-u16 encoding",
             ));
         }
-        sig_count |= usize::from(byte & 0x7f) << (i * 7);
-        header_len = i + 1;
+        value |= usize::from(byte & 0x7f) << (i * 7);
+        len = i + 1;
         if byte & 0x80 == 0 {
             break;
         }
         if i == 2 {
             return Err(SchemeError::MalformedCredential(
-                "SVM signature count exceeds compact-u16 range",
+                "SVM compact-u16 exceeds range",
             ));
         }
     }
+    *cursor = cursor
+        .checked_add(len)
+        .ok_or(SchemeError::MalformedCredential(
+            "SVM transaction offset overflows",
+        ))?;
+    Ok(value)
+}
+
+fn skip_bytes(bytes: &[u8], cursor: &mut usize, count: usize) -> Result<(), SchemeError> {
+    let next = cursor
+        .checked_add(count)
+        .filter(|&n| n <= bytes.len())
+        .ok_or(SchemeError::MalformedCredential(
+            "SVM transaction is truncated",
+        ))?;
+    *cursor = next;
+    Ok(())
+}
+
+fn extract_solana_message_bytes(decoded: &[u8]) -> Result<&[u8], SchemeError> {
+    let mut sig_cursor = 0usize;
+    let sig_count = read_compact_u16(decoded, &mut sig_cursor)?;
     if !(1..=31).contains(&sig_count) {
         return Err(SchemeError::MalformedCredential(
             "SVM signature count must be in 1..=31",
@@ -620,7 +648,7 @@ fn extract_solana_message_bytes(decoded: &[u8]) -> Result<&[u8], SchemeError> {
         .ok_or(SchemeError::MalformedCredential(
             "SVM signature section overflows",
         ))?;
-    let msg_start = header_len
+    let msg_start = sig_cursor
         .checked_add(sig_bytes)
         .ok_or(SchemeError::MalformedCredential(
             "SVM signature section overflows",
@@ -631,14 +659,80 @@ fn extract_solana_message_bytes(decoded: &[u8]) -> Result<&[u8], SchemeError> {
         ));
     }
     let msg = &decoded[msg_start..];
-    let header_ok = if msg[0] & 0x80 != 0 {
-        msg.len() >= 4 && usize::from(msg[1]) == sig_count
-    } else {
-        msg.len() >= 3 && usize::from(msg[0]) == sig_count
+    let (version, mut cursor) = match msg[0] {
+        0..=0x7f => (None, 0usize),
+        0x80 => (Some(0u8), 1usize),
+        _ => {
+            return Err(SchemeError::MalformedCredential(
+                "unsupported SVM message version",
+            ));
+        }
     };
-    if !header_ok {
+    let header_end = cursor.checked_add(3).filter(|&n| n <= msg.len()).ok_or(
+        SchemeError::MalformedCredential("SVM message header is truncated"),
+    )?;
+    let num_required_signatures = msg[cursor];
+    let num_readonly_signed = msg[cursor + 1];
+    let num_readonly_unsigned = msg[cursor + 2];
+    cursor = header_end;
+    let req_sigs = usize::from(num_required_signatures);
+    if req_sigs != sig_count {
         return Err(SchemeError::MalformedCredential(
             "SVM message header does not match signature count",
+        ));
+    }
+    if num_readonly_signed > num_required_signatures {
+        return Err(SchemeError::MalformedCredential(
+            "SVM message header readonly signed count exceeds required signatures",
+        ));
+    }
+
+    let num_keys = read_compact_u16(msg, &mut cursor)?;
+    if num_keys < req_sigs {
+        return Err(SchemeError::MalformedCredential(
+            "SVM account_keys count is smaller than required signatures",
+        ));
+    }
+    if usize::from(num_readonly_unsigned) > num_keys - req_sigs {
+        return Err(SchemeError::MalformedCredential(
+            "SVM message header readonly unsigned count exceeds unsigned keys",
+        ));
+    }
+    let keys_bytes = num_keys
+        .checked_mul(32)
+        .ok_or(SchemeError::MalformedCredential(
+            "SVM account_keys section overflows",
+        ))?;
+    skip_bytes(msg, &mut cursor, keys_bytes)?;
+
+    // recent_blockhash
+    skip_bytes(msg, &mut cursor, 32)?;
+
+    // instructions
+    let num_ix = read_compact_u16(msg, &mut cursor)?;
+    for _ in 0..num_ix {
+        skip_bytes(msg, &mut cursor, 1)?;
+        let acct_len = read_compact_u16(msg, &mut cursor)?;
+        skip_bytes(msg, &mut cursor, acct_len)?;
+        let data_len = read_compact_u16(msg, &mut cursor)?;
+        skip_bytes(msg, &mut cursor, data_len)?;
+    }
+
+    // address_table_lookups (v0 only)
+    if version == Some(0) {
+        let num_lut = read_compact_u16(msg, &mut cursor)?;
+        for _ in 0..num_lut {
+            skip_bytes(msg, &mut cursor, 32)?;
+            let writable_len = read_compact_u16(msg, &mut cursor)?;
+            skip_bytes(msg, &mut cursor, writable_len)?;
+            let readonly_len = read_compact_u16(msg, &mut cursor)?;
+            skip_bytes(msg, &mut cursor, readonly_len)?;
+        }
+    }
+
+    if cursor != msg.len() {
+        return Err(SchemeError::MalformedCredential(
+            "SVM transaction has trailing bytes",
         ));
     }
     Ok(msg)

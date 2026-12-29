@@ -8,13 +8,14 @@ Pins [`atsp-protocol/x402-conformance`](https://github.com/atsp-protocol/x402-co
 
 ## Running
 
+Either `X402_CONFORMANCE_SRC=/path/to/x402-conformance/src` (local runs) or
+`BUSBAR_CONFORMANCE_INPUTS=/path/to/inputs.json` (CI runs) is **required**; the runner does not
+download the upstream archive when unset.
+
 ```bash
 cargo build --locked -p busbar-auth-x402 --example x402_resource_server
-python3 -I testing/conformance/x402_conformance.py
+X402_CONFORMANCE_SRC=/path/to/x402-conformance/src python3 -I testing/conformance/x402_conformance.py
 ```
-
-When the pinned upstream source tree is pre-staged in CI images, pass
-`X402_CONFORMANCE_SRC=/path/to/x402-conformance/src` for completely offline execution.
 
 ## Three Legs
 

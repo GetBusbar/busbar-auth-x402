@@ -18,7 +18,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,6 +39,7 @@ pub const DEFAULT_REPLAY_TTL_S: u64 = 300;
 pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 100_000;
 const MAX_SINGLE_RECEIPT_BYTES: usize = 8 * 1024;
 const DEFAULT_MAX_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
+const PURGE_BUDGET: usize = 64;
 
 /// Transport-neutral HTTP request fed into [`ResourceServer::handle`].
 #[derive(Clone, Debug)]
@@ -299,73 +300,45 @@ impl MemoryReplayStore {
         }
     }
 
-    fn commit_locked(
+    fn purge_expired_bounded(
         &self,
         state: &mut MemoryReplayState,
-        key: &str,
-        cached: Option<(&Arc<SettleResponse>, usize)>,
         now: Instant,
+        budget: usize,
+        needed_entries: usize,
+        needed_receipt_bytes: usize,
     ) {
-        let expires_at = now + self.ttl;
-        if let Some(entry) = state.entries.get_mut(key) {
-            match entry.status {
-                ReplayStatus::InFlight => {}
-                ReplayStatus::Pending {
-                    expires_at: old_exp,
-                } => {
-                    state.expiry.remove(&(old_exp, Arc::clone(&entry.key)));
-                }
-                ReplayStatus::Committed {
-                    expires_at: old_exp,
-                    receipt_bytes: old_bytes,
-                    ..
-                } => {
-                    state.expiry.remove(&(old_exp, Arc::clone(&entry.key)));
-                    state.total_receipt_bytes = state.total_receipt_bytes.saturating_sub(old_bytes);
+        let mut inspected = 0usize;
+        while let Some((exp, _)) = state.expiry.first() {
+            if *exp > now {
+                break;
+            }
+            let need_entry_room = needed_entries > 0
+                && state.entries.len().saturating_add(needed_entries) > self.max_entries;
+            let need_receipt_room = needed_receipt_bytes > 0
+                && state
+                    .total_receipt_bytes
+                    .saturating_add(needed_receipt_bytes)
+                    > self.max_receipt_bytes;
+            if inspected >= budget && !need_entry_room && !need_receipt_room {
+                break;
+            }
+            let Some((_, key)) = state.expiry.pop_first() else {
+                break;
+            };
+            inspected = inspected.saturating_add(1);
+            if let Entry::Occupied(occ) = state.entries.entry(key) {
+                let should_remove = match occ.get().status {
+                    ReplayStatus::InFlight => false,
+                    ReplayStatus::Pending { expires_at }
+                    | ReplayStatus::Committed { expires_at, .. } => expires_at <= now,
+                };
+                if should_remove {
+                    let removed = occ.remove();
+                    release_entry_receipt(&mut state.total_receipt_bytes, &removed.status);
                 }
             }
-            let (response, receipt_bytes) = if let Some((arc_resp, size)) = cached
-                && state.total_receipt_bytes.saturating_add(size) <= self.max_receipt_bytes
-            {
-                state.total_receipt_bytes = state.total_receipt_bytes.saturating_add(size);
-                (Some(Arc::clone(arc_resp)), size)
-            } else {
-                (None, 0)
-            };
-            let key_arc = Arc::clone(&entry.key);
-            entry.status = ReplayStatus::Committed {
-                response,
-                receipt_bytes,
-                expires_at,
-            };
-            state.expiry.insert((expires_at, key_arc));
-            return;
         }
-        purge_expired(state, now);
-        if state.entries.len() >= self.max_entries {
-            return;
-        }
-        let (response, receipt_bytes) = if let Some((arc_resp, size)) = cached
-            && state.total_receipt_bytes.saturating_add(size) <= self.max_receipt_bytes
-        {
-            state.total_receipt_bytes = state.total_receipt_bytes.saturating_add(size);
-            (Some(Arc::clone(arc_resp)), size)
-        } else {
-            (None, 0)
-        };
-        let key_arc: Arc<str> = Arc::from(key);
-        state.expiry.insert((expires_at, Arc::clone(&key_arc)));
-        state.entries.insert(
-            Arc::clone(&key_arc),
-            ReplayEntry {
-                key: key_arc,
-                status: ReplayStatus::Committed {
-                    response,
-                    receipt_bytes,
-                    expires_at,
-                },
-            },
-        );
     }
 
     fn mark_pending_locked(&self, state: &mut MemoryReplayState, key: &str, now: Instant) {
@@ -385,7 +358,7 @@ impl MemoryReplayStore {
             state.expiry.insert((expires_at, key_arc));
             return;
         }
-        purge_expired(state, now);
+        self.purge_expired_bounded(state, now, PURGE_BUDGET, 1, 0);
         if state.entries.len() >= self.max_entries {
             return;
         }
@@ -408,28 +381,35 @@ fn estimate_receipt_bytes(resp: &SettleResponse) -> usize {
     }
 }
 
-fn purge_expired(state: &mut MemoryReplayState, now: Instant) {
-    while let Some((exp, _)) = state.expiry.first() {
-        if *exp > now {
-            break;
-        }
-        let Some((_, key)) = state.expiry.pop_first() else {
-            break;
-        };
-        let should_remove = match state.entries.get(&key) {
-            Some(entry) => match entry.status {
-                ReplayStatus::InFlight => false,
-                ReplayStatus::Pending { expires_at }
-                | ReplayStatus::Committed { expires_at, .. } => expires_at <= now,
-            },
-            None => false,
-        };
-        if should_remove
-            && let Some(removed) = state.entries.remove(&key)
-            && let ReplayStatus::Committed { receipt_bytes, .. } = removed.status
-        {
-            state.total_receipt_bytes = state.total_receipt_bytes.saturating_sub(receipt_bytes);
-        }
+/// Decrements `total_receipt_bytes` only when dropping the sole remaining `Arc` handle to a
+/// cached settlement receipt under `MemoryReplayStore::state`'s mutex.
+fn release_entry_receipt(total_receipt_bytes: &mut usize, status: &ReplayStatus) {
+    if let ReplayStatus::Committed {
+        response: Some(arc),
+        receipt_bytes,
+        ..
+    } = status
+        && Arc::strong_count(arc) == 1
+    {
+        *total_receipt_bytes = total_receipt_bytes.saturating_sub(*receipt_bytes);
+    }
+}
+
+fn evict_if_expired(state: &mut MemoryReplayState, key: &str, now: Instant) {
+    let expired_at = match state.entries.get(key) {
+        Some(entry) => match entry.status {
+            ReplayStatus::InFlight => None,
+            ReplayStatus::Pending { expires_at } | ReplayStatus::Committed { expires_at, .. } => {
+                (expires_at <= now).then_some(expires_at)
+            }
+        },
+        None => None,
+    };
+    if let Some(exp) = expired_at
+        && let Some(removed) = state.entries.remove(key)
+    {
+        state.expiry.remove(&(exp, removed.key));
+        release_entry_receipt(&mut state.total_receipt_bytes, &removed.status);
     }
 }
 
@@ -453,29 +433,35 @@ impl ReplayStore for MemoryReplayStore {
         let Ok(mut guard) = self.state.lock() else {
             return Err(ReplayClaimError::Unavailable("replay store unavailable"));
         };
+        let state = &mut *guard;
         let now = Instant::now();
-        purge_expired(&mut guard, now);
-        if guard.entries.contains_key(primary) {
+        self.purge_expired_bounded(state, now, PURGE_BUDGET, 0, 0);
+        evict_if_expired(state, primary, now);
+        if state.entries.contains_key(primary) {
             return Err(ReplayClaimError::Conflict(
                 "payment already used or in flight",
             ));
         }
         let sec_distinct = secondary.filter(|&s| s != primary);
-        if let Some(sec) = sec_distinct
-            && guard.entries.contains_key(sec)
-        {
-            return Err(ReplayClaimError::Conflict(
-                "duplicate payment-identifier already settled or in flight",
-            ));
+        if let Some(sec) = sec_distinct {
+            evict_if_expired(state, sec, now);
+            if state.entries.contains_key(sec) {
+                return Err(ReplayClaimError::Conflict(
+                    "duplicate payment-identifier already settled or in flight",
+                ));
+            }
         }
         let needed = if sec_distinct.is_some() { 2 } else { 1 };
-        if guard.entries.len().saturating_add(needed) > self.max_entries {
+        if state.entries.len().saturating_add(needed) > self.max_entries {
+            self.purge_expired_bounded(state, now, 0, needed, 0);
+        }
+        if state.entries.len().saturating_add(needed) > self.max_entries {
             return Err(ReplayClaimError::Unavailable(
                 "replay store capacity exceeded",
             ));
         }
         let p_arc: Arc<str> = Arc::from(primary);
-        guard.entries.insert(
+        state.entries.insert(
             Arc::clone(&p_arc),
             ReplayEntry {
                 key: p_arc,
@@ -484,7 +470,7 @@ impl ReplayStore for MemoryReplayStore {
         );
         if let Some(sec) = sec_distinct {
             let s_arc: Arc<str> = Arc::from(sec);
-            guard.entries.insert(
+            state.entries.insert(
                 Arc::clone(&s_arc),
                 ReplayEntry {
                     key: s_arc,
@@ -530,14 +516,105 @@ impl ReplayStore for MemoryReplayStore {
                 None
             }
         };
-        let cached_ref = cached.as_ref().map(|(arc, size)| (arc, *size));
         if let Ok(mut guard) = self.state.lock() {
+            let state = &mut *guard;
             let now = Instant::now();
-            self.commit_locked(&mut guard, primary, cached_ref, now);
-            if let Some(sec) = secondary
-                && sec != primary
+            self.purge_expired_bounded(state, now, PURGE_BUDGET, 0, 0);
+            let sec_distinct = secondary.filter(|&s| s != primary);
+            let mut missing = usize::from(!state.entries.contains_key(primary));
+            if let Some(sec) = sec_distinct
+                && !state.entries.contains_key(sec)
             {
-                self.commit_locked(&mut guard, sec, cached_ref, now);
+                missing += 1;
+            }
+            if missing > 0 && state.entries.len().saturating_add(missing) > self.max_entries {
+                self.purge_expired_bounded(state, now, 0, missing, 0);
+            }
+            for key in [Some(primary), sec_distinct].into_iter().flatten() {
+                if let Some(entry) = state.entries.get_mut(key) {
+                    let old_status = std::mem::replace(&mut entry.status, ReplayStatus::InFlight);
+                    match old_status {
+                        ReplayStatus::InFlight => {}
+                        ReplayStatus::Pending {
+                            expires_at: old_exp,
+                        } => {
+                            state.expiry.remove(&(old_exp, Arc::clone(&entry.key)));
+                        }
+                        ReplayStatus::Committed {
+                            expires_at: old_exp,
+                            ..
+                        } => {
+                            state.expiry.remove(&(old_exp, Arc::clone(&entry.key)));
+                            release_entry_receipt(&mut state.total_receipt_bytes, &old_status);
+                        }
+                    }
+                }
+            }
+            let primary_exists = state.entries.contains_key(primary);
+            let will_insert_primary = primary_exists || state.entries.len() < self.max_entries;
+            let will_insert_sec = sec_distinct.is_some_and(|sec| {
+                state.entries.contains_key(sec)
+                    || state
+                        .entries
+                        .len()
+                        .saturating_add(usize::from(!primary_exists && will_insert_primary))
+                        < self.max_entries
+            });
+            let needed_receipt = cached.as_ref().map_or(0, |(_, size)| *size);
+            if (will_insert_primary || will_insert_sec)
+                && needed_receipt > 0
+                && state.total_receipt_bytes.saturating_add(needed_receipt) > self.max_receipt_bytes
+            {
+                self.purge_expired_bounded(state, now, 0, 0, needed_receipt);
+            }
+            // Bill the shared Arc<SettleResponse> at most once across primary and secondary keys.
+            let admitted = if (will_insert_primary || will_insert_sec)
+                && let Some((arc_resp, size)) = cached
+                && state.total_receipt_bytes.saturating_add(size) <= self.max_receipt_bytes
+            {
+                state.total_receipt_bytes = state.total_receipt_bytes.saturating_add(size);
+                Some((arc_resp, size))
+            } else {
+                None
+            };
+            let expires_at = now + self.ttl;
+            for (key, can_insert) in [
+                (Some(primary), will_insert_primary),
+                (sec_distinct, will_insert_sec),
+            ] {
+                let Some(key) = key else {
+                    continue;
+                };
+                if !can_insert {
+                    continue;
+                }
+                let (response, receipt_bytes) = match admitted {
+                    Some((ref arc, size)) => (Some(Arc::clone(arc)), size),
+                    None => (None, 0),
+                };
+                if let Some(entry) = state.entries.get_mut(key) {
+                    let key_arc = Arc::clone(&entry.key);
+                    entry.status = ReplayStatus::Committed {
+                        response,
+                        receipt_bytes,
+                        expires_at,
+                    };
+                    state.expiry.insert((expires_at, key_arc));
+                } else if state.entries.len() < self.max_entries {
+                    let key_arc: Arc<str> = Arc::from(key);
+                    state.expiry.insert((expires_at, Arc::clone(&key_arc)));
+                    state.entries.insert(
+                        Arc::clone(&key_arc),
+                        ReplayEntry {
+                            key: key_arc,
+                            status: ReplayStatus::Committed {
+                                response,
+                                receipt_bytes,
+                                expires_at,
+                            },
+                        },
+                    );
+                }
             }
         }
     }

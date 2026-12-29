@@ -5,8 +5,8 @@ HTTP 402 payment protocol (**x402 v2**) auth plugin for Busbar (`module: x402`, 
 ## Capabilities
 
 - **x402 v2 wire validation**: base64-encoded JSON `PAYMENT-REQUIRED` (`<= 8,190` bytes), `PAYMENT-SIGNATURE`, and `PAYMENT-RESPONSE` headers with strict CAIP-2 network ID validation (`eip155:*`, `solana:*`).
-- **Payment flows**: supports `authorization` (verify -> handler -> settle, never settling on `5xx`), `upfront` (settle before handler), and `escrow` flows.
-- **Facilitator integration**: `POST <prefix>/verify`, `POST <prefix>/settle`, and `GET /supported` discovery (`M_REFRESH`) over Busbar `Need::FETCH` with fail-closed handling on `settlement_pending`, timeouts, or malformed payloads.
+- **Payment flows**: inbound routes support `authorization` (verify -> handler -> settle, never settling on `5xx`) and `upfront` (settle before handler); `escrow` is validated at the wire-schema layer but rejected fail-closed on inbound routes until specified.
+- **Facilitator integration**: `POST <prefix>/verify`, `POST <prefix>/settle`, and `GET <prefix>/supported` discovery (`M_REFRESH`) over Busbar `Need::FETCH` with fail-closed handling on `settlement_pending`, timeouts, or malformed payloads.
 - **Replay and security invariants**: atomic replay keys derived with Engine host SHA-256 (`HostExt`), path canonicalization, unpaid `HEAD` 402 / paid `HEAD` 405 enforcement, `Cache-Control: private, no-store`, `Vary: PAYMENT-SIGNATURE`, zero secret reflection, and CORS headers.
 - **Pluggable scheme seam**: `scheme::PaymentScheme` and `scheme::SchemeRegistry` decouple gateway orchestration from x402 wire formats so adjacent HTTP 402 challenge protocols (such as RFC 7235 Machine Payments Protocol / MPP) can plug in cleanly.
 - **Outbound spend governance**: `M_OUTBOUND` (`D_OUTBOUND_STYLE("x402")`, `Style::PER_REQUEST`) enforces per-request caps and network/asset/scheme allowlists.
