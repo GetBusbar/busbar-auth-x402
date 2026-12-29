@@ -293,3 +293,167 @@ async fn registry_supports_both_x402_and_mpp_adapters() {
         .await;
     assert_eq!(replay.status, 402);
 }
+
+struct NativeMppScheme;
+
+impl PaymentScheme for NativeMppScheme {
+    fn id(&self) -> &'static str {
+        "mpp"
+    }
+
+    fn credential_header(&self) -> &'static str {
+        "authorization"
+    }
+
+    fn challenge_header(&self) -> &'static str {
+        "WWW-Authenticate"
+    }
+
+    fn receipt_header(&self) -> &'static str {
+        "Payment-Receipt"
+    }
+
+    fn build_challenge(
+        &self,
+        resource_url: &str,
+        route: &RoutePolicy,
+        _reason: Option<&str>,
+    ) -> Result<ChallengeHeader, SchemeError> {
+        let offer = route
+            .accepts
+            .first()
+            .ok_or(SchemeError::Internal("no payment offer"))?;
+        Ok(ChallengeHeader {
+            name: "WWW-Authenticate",
+            value: format!(
+                "Payment realm=\"{resource_url}\", method=\"{}\", amount=\"{}\"",
+                offer.scheme, offer.amount
+            ),
+        })
+    }
+
+    fn parse_credential(&self, raw_header: &str) -> Result<ParsedCredential, SchemeError> {
+        let token = raw_header
+            .strip_prefix("Payment ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(SchemeError::MalformedCredential(
+                "Authorization header must use Payment scheme",
+            ))?;
+        let raw = codec::base64_decode(token.as_bytes()).ok_or(
+            SchemeError::MalformedCredential("MPP credential not base64"),
+        )?;
+        let val = json::parse_value(&raw)
+            .map_err(|_| SchemeError::MalformedCredential("MPP credential not JSON"))?;
+        let obj = val.as_object().ok_or(SchemeError::MalformedCredential(
+            "MPP credential not object",
+        ))?;
+        let amount = obj
+            .get("amount")
+            .and_then(Value::as_str)
+            .ok_or(SchemeError::MalformedCredential("missing amount"))?
+            .to_owned();
+        let receipt_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or(SchemeError::MalformedCredential("missing id"))?
+            .to_owned();
+        Ok(ParsedCredential {
+            adapter: "mpp",
+            payment_scheme: "exact".to_owned(),
+            network: "eip155:84532".to_owned(),
+            asset: "0x036CbD53842c5426634e7929541eC2318f3dCF7e".to_owned(),
+            pay_to: "0x209693Bc6afc0C5328bA36FaF03C514EF312287C".to_owned(),
+            amount,
+            payer_hint: Some("payer-mpp-1".to_owned()),
+            resource_url: None,
+            replay_material: format!("mpp:{receipt_id}"),
+            idempotency_id: Some(receipt_id),
+            raw_json: raw.as_slice().to_vec(),
+        })
+    }
+
+    fn match_requirement(
+        &self,
+        cred: &ParsedCredential,
+        route: &RoutePolicy,
+        _canonical_resource_url: &str,
+    ) -> Result<MatchedRequirement, SchemeError> {
+        let offer = route
+            .accepts
+            .iter()
+            .find(|o| o.amount == cred.amount && o.network == cred.network)
+            .ok_or(SchemeError::RequirementMismatch(
+                "MPP credential does not match route offer",
+            ))?;
+        Ok(MatchedRequirement {
+            requirement: offer.clone(),
+            flow: PaymentFlow::Authorization,
+        })
+    }
+
+    fn build_receipt(&self, settlement: &SettleResponse) -> Result<ReceiptHeader, SchemeError> {
+        Ok(ReceiptHeader {
+            name: "Payment-Receipt",
+            value: format!(
+                "tx={}, success={}",
+                settlement.transaction, settlement.success
+            ),
+        })
+    }
+}
+
+#[tokio::test]
+async fn mpp_adapter_with_native_non_x402_raw_json_succeeds() {
+    let server = ResourceServer::with_scheme(
+        sample_settings(),
+        Arc::new(NativeMppScheme),
+        OkFacilitator,
+        MemoryReplayStore::new(),
+    );
+
+    let unpaid = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "api.example".to_owned(),
+                headers: vec![],
+            },
+            |_| async { unreachable!("unpaid must not run handler") },
+        )
+        .await;
+    assert_eq!(unpaid.status, 402);
+    let unpaid_body = String::from_utf8_lossy(&unpaid.body);
+    assert!(
+        unpaid_body.contains("AUTHORIZATION"),
+        "402 body must reference AUTHORIZATION, got {unpaid_body}"
+    );
+    assert!(!unpaid_body.contains("PAYMENT-SIGNATURE"));
+
+    let cred = codec::base64_encode(br#"{"mpp":"v1","id":"native-1","amount":"10000"}"#);
+    let paid = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "api.example".to_owned(),
+                headers: vec![("Authorization".to_owned(), format!("Payment {cred}"))],
+            },
+            |_| async {
+                HttpResponse {
+                    status: 200,
+                    headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                    body: br#"{"native":true}"#.to_vec(),
+                }
+            },
+        )
+        .await;
+    assert_eq!(paid.status, 200);
+    assert_eq!(paid.body, br#"{"native":true}"#);
+    assert!(
+        paid.header("Payment-Receipt")
+            .expect("Payment-Receipt")
+            .contains("success=true")
+    );
+}

@@ -36,6 +36,7 @@ enum FaultMode {
     Normal,
     VerifyReject,
     VerifyUnavailable,
+    FacilitatorProtocol,
     SettleReject,
     SettlePending,
     SettleTimeout,
@@ -84,6 +85,7 @@ impl FacilitatorClient for MockFacilitator {
                 extra: None,
             }),
             FaultMode::VerifyUnavailable => Err(FacilitatorError::Unavailable("timeout")),
+            FaultMode::FacilitatorProtocol => Err(FacilitatorError::Protocol("bad status")),
             _ => Ok(VerifyResponse {
                 is_valid: true,
                 invalid_reason: None,
@@ -230,11 +232,12 @@ fn default_routes() -> Vec<RoutePolicy> {
     ]
 }
 
-fn signed_header(
+fn signed_header_with_flow(
     payer: &str,
     nonce: &str,
     sig: &str,
     amount: &str,
+    flow: Option<&str>,
     resource_url: Option<&str>,
     payment_id: Option<&str>,
 ) -> String {
@@ -269,11 +272,22 @@ fn signed_header(
             tags: None,
             icon_url: None,
         }),
-        accepted: evm_offer(amount, None),
+        accepted: evm_offer(amount, flow),
         payload: payload_map,
         extensions,
     };
     wire::encode_base64_json(&payload).expect("encode payload")
+}
+
+fn signed_header(
+    payer: &str,
+    nonce: &str,
+    sig: &str,
+    amount: &str,
+    resource_url: Option<&str>,
+    payment_id: Option<&str>,
+) -> String {
+    signed_header_with_flow(payer, nonce, sig, amount, None, resource_url, payment_id)
 }
 
 #[tokio::test]
@@ -637,11 +651,41 @@ async fn r36_authorization_5xx_skips_settle_while_upfront_5xx_emits_receipt() {
         fac_up,
         MemoryReplayStore::new(),
     );
-    let sig_up = signed_header(
+    let sig_up_omit = signed_header(
+        PAYER_B,
+        "0x500b00",
+        "0xsig500b00",
+        "10000",
+        Some("http://127.0.0.1:4020/upfront"),
+        None,
+    );
+    let resp_up_omit = srv_up
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/upfront".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig_up_omit)],
+            },
+            |_| async {
+                HttpResponse {
+                    status: 502,
+                    headers: vec![],
+                    body: b"upstream boom".to_vec(),
+                }
+            },
+        )
+        .await;
+    assert_eq!(
+        resp_up_omit.status, 402,
+        "omitted paymentFlow in credential must be rejected against upfront-only route"
+    );
+    let sig_up = signed_header_with_flow(
         PAYER_B,
         "0x500b",
         "0xsig500b",
         "10000",
+        Some("upfront"),
         Some("http://127.0.0.1:4020/upfront"),
         None,
     );
@@ -683,6 +727,7 @@ async fn fault_injection_verify_and_settle_failures_and_pending_never_credit() {
     for mode in [
         FaultMode::VerifyReject,
         FaultMode::VerifyUnavailable,
+        FaultMode::FacilitatorProtocol,
         FaultMode::SettleReject,
         FaultMode::SettlePending,
         FaultMode::SettleTimeout,
@@ -712,7 +757,21 @@ async fn fault_injection_verify_and_settle_failures_and_pending_never_credit() {
                 },
             )
             .await;
-        assert_eq!(resp.status, 402, "fault mode must never deliver 2xx");
+        let expected_status = match mode {
+            FaultMode::VerifyUnavailable | FaultMode::SettleTimeout => 503,
+            FaultMode::FacilitatorProtocol => 502,
+            _ => 402,
+        };
+        assert_eq!(
+            resp.status, expected_status,
+            "fault mode must return expected status and never deliver 2xx"
+        );
+        if expected_status != 402 {
+            assert!(
+                resp.header(HEADER_PAYMENT_REQUIRED).is_none(),
+                "502/503 facilitator errors must not emit PAYMENT-REQUIRED"
+            );
+        }
         assert!(
             !String::from_utf8_lossy(&resp.body).contains("paid goods"),
             "fault mode must never leak paid goods"
@@ -1066,4 +1125,1011 @@ async fn round1_regression_replay_idempotency_routes_urls_non2xx_and_permit2() {
         .await;
     assert_eq!(resp_net.status, 402);
     assert!(resp_net.header(HEADER_PAYMENT_RESPONSE).is_none());
+}
+
+struct SharedReplay(Arc<MemoryReplayStore>);
+
+impl busbar_auth_x402::resource::ReplayStore for SharedReplay {
+    fn claim(&self, key: &str) -> bool {
+        self.0.claim(key)
+    }
+
+    fn release(&self, key: &str) {
+        self.0.release(key);
+    }
+
+    fn commit(&self, key: &str, response: SettleResponse) {
+        self.0.commit(key, response);
+    }
+
+    fn mark_pending(&self, key: &str) {
+        self.0.mark_pending(key);
+    }
+
+    fn get_committed(&self, key: &str) -> Option<SettleResponse> {
+        self.0.get_committed(key)
+    }
+}
+
+fn decode_required_header(resp: &HttpResponse) -> PaymentRequired {
+    let hdr = resp
+        .header(HEADER_PAYMENT_REQUIRED)
+        .expect("PAYMENT-REQUIRED header must be present");
+    let raw = codec::base64_decode(hdr.as_bytes()).expect("valid base64");
+    json::parse(&raw).expect("valid PaymentRequired JSON")
+}
+
+#[tokio::test]
+async fn r2_f01_spoofed_host_cannot_override_resource_url() {
+    let fac = MockFacilitator::new(FaultMode::Normal);
+    let server = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        fac,
+        MemoryReplayStore::new(),
+    );
+    let unpaid = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "evil.example/other?x=".to_owned(),
+                headers: vec![],
+            },
+            |_| async { unreachable!("unpaid request must not reach handler") },
+        )
+        .await;
+    assert_eq!(unpaid.status, 402);
+    let decoded = decode_required_header(&unpaid);
+    assert_eq!(decoded.resource.url, "http://127.0.0.1:4020/paid");
+
+    let evil_sig = signed_header(
+        PAYER_A,
+        "0xspoof01",
+        "0xsigspoof",
+        "10000",
+        Some("http://evil.example/paid"),
+        None,
+    );
+    let paid = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "evil.example".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), evil_sig)],
+            },
+            |_| async { unreachable!("spoofed Host must not match trusted resource URL") },
+        )
+        .await;
+    assert_eq!(paid.status, 402);
+}
+
+#[tokio::test]
+async fn r2_f02_percent_encoding_preserves_space_and_blocks_delimiter_smuggling() {
+    let fac = MockFacilitator::new(FaultMode::Normal);
+    let server = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        fac,
+        MemoryReplayStore::new(),
+    );
+
+    let unpaid_space = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid/my%20file".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![],
+            },
+            |_| async { unreachable!("unpaid request must not reach handler") },
+        )
+        .await;
+    assert_eq!(unpaid_space.status, 402);
+    assert_eq!(
+        decode_required_header(&unpaid_space).resource.url,
+        "http://127.0.0.1:4020/paid/my%20file"
+    );
+
+    let paid_space_sig = signed_header(
+        PAYER_A,
+        "0xspace01",
+        "0xsigspace",
+        "10000",
+        Some("http://127.0.0.1:4020/paid/my%20file"),
+        None,
+    );
+    let paid_space = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid/my%20file".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), paid_space_sig)],
+            },
+            |_| async {
+                HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"space-ok".to_vec(),
+                }
+            },
+        )
+        .await;
+    assert_eq!(paid_space.status, 200);
+
+    let hash_sig = signed_header(
+        PAYER_A,
+        "0xhash01",
+        "0xsighash",
+        "10000",
+        Some("http://127.0.0.1:4020/paid"),
+        None,
+    );
+    let hash_resp = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid/%23secret".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), hash_sig)],
+            },
+            |_| async { unreachable!("%23 must not truncate path to /paid") },
+        )
+        .await;
+    assert_eq!(hash_resp.status, 402);
+
+    let query_sig = signed_header(
+        PAYER_A,
+        "0xqry01",
+        "0xsigqry",
+        "10000",
+        Some("http://127.0.0.1:4020/paid/item"),
+        None,
+    );
+    let query_resp = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid/item%3Fsecret".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), query_sig)],
+            },
+            |_| async { unreachable!("%3F must not truncate path to /paid/item") },
+        )
+        .await;
+    assert_eq!(query_resp.status, 402);
+}
+
+#[tokio::test]
+async fn r2_f03_settle_pending_with_empty_payer_emits_receipt_and_blocks_retry() {
+    struct EmptyPayerPendingFacilitator {
+        verify_calls: Arc<AtomicUsize>,
+    }
+
+    impl FacilitatorClient for EmptyPayerPendingFacilitator {
+        async fn verify(
+            &self,
+            _req: FacilitatorRequest,
+        ) -> Result<VerifyResponse, FacilitatorError> {
+            self.verify_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(VerifyResponse {
+                is_valid: true,
+                invalid_reason: None,
+                invalid_message: None,
+                payer: Some(PAYER_A.to_owned()),
+                extensions: None,
+                extra: None,
+            })
+        }
+
+        async fn settle(
+            &self,
+            req: FacilitatorRequest,
+        ) -> Result<SettleResponse, FacilitatorError> {
+            Ok(SettleResponse {
+                success: false,
+                error_reason: Some(ERR_SETTLEMENT_PENDING.to_owned()),
+                error_message: Some("pending".to_owned()),
+                payer: Some(String::new()),
+                transaction: TX_HASH.to_owned(),
+                network: req.payment_requirements.network,
+                amount: None,
+                extensions: None,
+            })
+        }
+    }
+
+    let verify_calls = Arc::new(AtomicUsize::new(0));
+    let replay = Arc::new(MemoryReplayStore::new());
+    let server = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        EmptyPayerPendingFacilitator {
+            verify_calls: Arc::clone(&verify_calls),
+        },
+        SharedReplay(Arc::clone(&replay)),
+    );
+    let sig = signed_header(PAYER_A, "0xpendempty1", "0xsigpend", "10000", None, None);
+    let req = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/paid".to_owned(),
+        authority: "127.0.0.1:4020".to_owned(),
+        headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig)],
+    };
+    let resp = server
+        .handle(&req, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        })
+        .await;
+    assert_eq!(resp.status, 402);
+    let receipt_hdr = resp
+        .header(HEADER_PAYMENT_RESPONSE)
+        .expect("settlement_pending with empty payer must still emit PAYMENT-RESPONSE");
+    let settle: SettleResponse =
+        json::parse(&codec::base64_decode(receipt_hdr.as_bytes()).expect("b64")).expect("json");
+    assert_eq!(settle.error_reason.as_deref(), Some(ERR_SETTLEMENT_PENDING));
+
+    let retry = server
+        .handle(&req, |_| async {
+            unreachable!("pending key must block retry")
+        })
+        .await;
+    assert_eq!(retry.status, 402);
+    assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn r2_f04_settle_timeout_and_dropped_future_mark_pending() {
+    let replay = Arc::new(MemoryReplayStore::new());
+    let fac_timeout = MockFacilitator::new(FaultMode::SettleTimeout);
+    let verify_timeout = Arc::clone(&fac_timeout.verify_calls);
+    let srv_timeout = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        fac_timeout,
+        SharedReplay(Arc::clone(&replay)),
+    );
+    let sig = signed_header(PAYER_A, "0xtimeout01", "0xsigto", "10000", None, None);
+    let req = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/paid".to_owned(),
+        authority: "127.0.0.1:4020".to_owned(),
+        headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig)],
+    };
+    let first = srv_timeout
+        .handle(&req, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        })
+        .await;
+    assert_eq!(first.status, 503);
+    let second = srv_timeout
+        .handle(&req, |_| async {
+            unreachable!("retry after settle timeout must be blocked")
+        })
+        .await;
+    assert_eq!(second.status, 402);
+    assert_eq!(verify_timeout.load(Ordering::SeqCst), 1);
+
+    struct PauseOnSettleFacilitator {
+        verify_calls: Arc<AtomicUsize>,
+        settle_started: Arc<tokio::sync::Notify>,
+    }
+
+    impl FacilitatorClient for PauseOnSettleFacilitator {
+        async fn verify(
+            &self,
+            _req: FacilitatorRequest,
+        ) -> Result<VerifyResponse, FacilitatorError> {
+            self.verify_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(VerifyResponse {
+                is_valid: true,
+                invalid_reason: None,
+                invalid_message: None,
+                payer: Some(PAYER_A.to_owned()),
+                extensions: None,
+                extra: None,
+            })
+        }
+
+        async fn settle(
+            &self,
+            _req: FacilitatorRequest,
+        ) -> Result<SettleResponse, FacilitatorError> {
+            self.settle_started.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!("pending never resolves")
+        }
+    }
+
+    let drop_verify = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let drop_replay = Arc::new(MemoryReplayStore::new());
+    let srv_drop = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        PauseOnSettleFacilitator {
+            verify_calls: Arc::clone(&drop_verify),
+            settle_started: Arc::clone(&started),
+        },
+        SharedReplay(Arc::clone(&drop_replay)),
+    );
+    let sig_drop = signed_header(PAYER_A, "0xdrop01", "0xsigdrop", "10000", None, None);
+    let req_drop = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/paid".to_owned(),
+        authority: "127.0.0.1:4020".to_owned(),
+        headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig_drop)],
+    };
+    tokio::select! {
+        _ = srv_drop.handle(&req_drop, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        }) => panic!("settle future should stay pending"),
+        _ = started.notified() => {}
+    }
+    let after_drop = srv_drop
+        .handle(&req_drop, |_| async {
+            unreachable!("dropped mid-settle request must stay pending")
+        })
+        .await;
+    assert_eq!(after_drop.status, 402);
+    assert_eq!(drop_verify.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn r2_f07_validate_requirements_accepts_evm_exact_permit2_without_eip712_domain() {
+    let mut extra = json::Map::new();
+    extra.insert(
+        "assetTransferMethod".to_owned(),
+        Value::String("permit2".to_owned()),
+    );
+    let offer = PaymentRequirements {
+        scheme: "exact".to_owned(),
+        network: BASE_SEPOLIA.to_owned(),
+        amount: "10000".to_owned(),
+        asset: BASE_SEPOLIA_USDC.to_owned(),
+        pay_to: PAY_TO.to_owned(),
+        max_timeout_seconds: 60,
+        extra: Some(extra),
+    };
+    assert!(wire::validate_requirements(&offer).is_ok());
+}
+
+#[test]
+fn r2_f08_requirement_matches_enforces_flow_transfer_method_feepayer_and_eip712() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let scheme = X402V2Scheme::new();
+    let base_url = "http://127.0.0.1:4020/paid";
+
+    let upfront_route = RoutePolicy {
+        path_prefix: "/upfront".to_owned(),
+        methods: vec!["GET".to_owned()],
+        resource: ResourceInfo {
+            url: "http://127.0.0.1:4020/upfront".to_owned(),
+            description: None,
+            mime_type: None,
+            service_name: None,
+            tags: None,
+            icon_url: None,
+        },
+        accepts: vec![evm_offer("10000", Some("upfront"))],
+    };
+    let omitted_flow_hdr = signed_header(PAYER_A, "0xflow01", "0xsig", "10000", None, None);
+    let omitted_flow_cred = scheme.parse_credential(&omitted_flow_hdr).expect("parse");
+    assert!(
+        scheme
+            .match_requirement(
+                &omitted_flow_cred,
+                &upfront_route,
+                "http://127.0.0.1:4020/upfront"
+            )
+            .is_err(),
+        "omitted paymentFlow must not match upfront offer"
+    );
+
+    let eip3009_route = default_routes().remove(0);
+    let mut p2_extra = json::Map::new();
+    p2_extra.insert(
+        "assetTransferMethod".to_owned(),
+        Value::String("permit2".to_owned()),
+    );
+    p2_extra.insert("name".to_owned(), Value::String("USDC".to_owned()));
+    p2_extra.insert("version".to_owned(), Value::String("2".to_owned()));
+    let mut p2_payload = json::Map::new();
+    p2_payload.insert(
+        "signature".to_owned(),
+        Value::String("0xdeadbeef".to_owned()),
+    );
+    p2_payload.insert(
+        "permit2Authorization".to_owned(),
+        json::json!({
+            "from": PAYER_A,
+            "nonce": "1",
+            "permitted": { "token": BASE_SEPOLIA_USDC, "amount": "10000" },
+            "spender": PAY_TO,
+            "deadline": "1900000000",
+            "witness": { "to": PAY_TO }
+        }),
+    );
+    let p2_hdr = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: PaymentRequirements {
+            extra: Some(p2_extra),
+            ..evm_offer("10000", None)
+        },
+        payload: p2_payload,
+        extensions: None,
+    })
+    .expect("encode");
+    let p2_cred = scheme.parse_credential(&p2_hdr).expect("parse permit2");
+    assert!(
+        scheme
+            .match_requirement(&p2_cred, &eip3009_route, base_url)
+            .is_err(),
+        "permit2 must not match EIP-3009 offer"
+    );
+
+    let svm_network = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+    let svm_fp = "11111111111111111111111111111111";
+    let mut svm_extra = json::Map::new();
+    svm_extra.insert("feePayer".to_owned(), Value::String(svm_fp.to_owned()));
+    svm_extra.insert(
+        "paymentFlow".to_owned(),
+        Value::String("upfront".to_owned()),
+    );
+    let svm_route = RoutePolicy {
+        path_prefix: "/paid".to_owned(),
+        methods: vec!["GET".to_owned()],
+        resource: eip3009_route.resource.clone(),
+        accepts: vec![PaymentRequirements {
+            scheme: "upto".to_owned(),
+            network: svm_network.to_owned(),
+            amount: "10000".to_owned(),
+            asset: svm_fp.to_owned(),
+            pay_to: svm_fp.to_owned(),
+            max_timeout_seconds: 60,
+            extra: Some(svm_extra),
+        }],
+    };
+    let mut svm_payload = json::Map::new();
+    svm_payload.insert(
+        "transaction".to_owned(),
+        Value::String(codec::base64_encode(b"svm-tx-bytes")),
+    );
+    let mut svm_client_extra = json::Map::new();
+    svm_client_extra.insert(
+        "paymentFlow".to_owned(),
+        Value::String("upfront".to_owned()),
+    );
+    let svm_hdr = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: PaymentRequirements {
+            scheme: "upto".to_owned(),
+            network: svm_network.to_owned(),
+            amount: "10000".to_owned(),
+            asset: svm_fp.to_owned(),
+            pay_to: svm_fp.to_owned(),
+            max_timeout_seconds: 60,
+            extra: Some(svm_client_extra),
+        },
+        payload: svm_payload,
+        extensions: None,
+    })
+    .expect("encode");
+    let svm_cred = scheme.parse_credential(&svm_hdr).expect("parse svm");
+    assert!(
+        scheme
+            .match_requirement(&svm_cred, &svm_route, base_url)
+            .is_err(),
+        "omitted feePayer must not match offer declaring feePayer"
+    );
+
+    let mut wrong_domain_extra = json::Map::new();
+    wrong_domain_extra.insert("name".to_owned(), Value::String("WRONG".to_owned()));
+    wrong_domain_extra.insert("version".to_owned(), Value::String("2".to_owned()));
+    let mut wd_payload = json::Map::new();
+    wd_payload.insert(
+        "signature".to_owned(),
+        Value::String("0xdeadbeef".to_owned()),
+    );
+    wd_payload.insert(
+        "authorization".to_owned(),
+        json::json!({
+            "from": PAYER_A,
+            "to": PAY_TO,
+            "value": "10000",
+            "validAfter": "1700000000",
+            "validBefore": "1900000000",
+            "nonce": "0x01020304"
+        }),
+    );
+    let wd_hdr = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: PaymentRequirements {
+            extra: Some(wrong_domain_extra),
+            ..evm_offer("10000", None)
+        },
+        payload: wd_payload,
+        extensions: None,
+    })
+    .expect("encode");
+    let wd_cred = scheme
+        .parse_credential(&wd_hdr)
+        .expect("parse wrong domain");
+    assert!(
+        scheme
+            .match_requirement(&wd_cred, &eip3009_route, base_url)
+            .is_err(),
+        "mismatched EIP-712 extra.name must be rejected"
+    );
+}
+
+#[test]
+fn r2_f09_parse_credential_rejects_incomplete_and_signature_only_evm_payloads() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let scheme = X402V2Scheme::new();
+    let encode_raw = |payload_map: json::Map| {
+        wire::encode_base64_json(&PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: None,
+            accepted: evm_offer("10000", None),
+            payload: payload_map,
+            extensions: None,
+        })
+        .expect("encode")
+    };
+
+    let mut no_sig = json::Map::new();
+    no_sig.insert(
+        "authorization".to_owned(),
+        json::json!({
+            "from": PAYER_A,
+            "to": PAY_TO,
+            "value": "10000",
+            "validAfter": "1700000000",
+            "validBefore": "1900000000",
+            "nonce": "0x01"
+        }),
+    );
+    assert!(scheme.parse_credential(&encode_raw(no_sig)).is_err());
+
+    for missing in ["to", "value", "validAfter", "validBefore"] {
+        let mut auth = json::Map::new();
+        auth.insert("from".to_owned(), Value::String(PAYER_A.to_owned()));
+        auth.insert("to".to_owned(), Value::String(PAY_TO.to_owned()));
+        auth.insert("value".to_owned(), Value::String("10000".to_owned()));
+        auth.insert(
+            "validAfter".to_owned(),
+            Value::String("1700000000".to_owned()),
+        );
+        auth.insert(
+            "validBefore".to_owned(),
+            Value::String("1900000000".to_owned()),
+        );
+        auth.insert("nonce".to_owned(), Value::String("0x01".to_owned()));
+        auth.remove(missing);
+        let mut map = json::Map::new();
+        map.insert(
+            "signature".to_owned(),
+            Value::String("0xdeadbeef".to_owned()),
+        );
+        map.insert("authorization".to_owned(), Value::Object(auth));
+        assert!(
+            scheme.parse_credential(&encode_raw(map)).is_err(),
+            "missing authorization.{missing} must be rejected"
+        );
+    }
+
+    let overpaid = signed_header(PAYER_A, "0x02", "0xdeadbeef", "20000", None, None);
+    let mut overpaid_payload: PaymentPayload =
+        json::parse(&codec::base64_decode(overpaid.as_bytes()).expect("b64")).expect("json");
+    "10000".clone_into(&mut overpaid_payload.accepted.amount);
+    let overpaid_hdr = wire::encode_base64_json(&overpaid_payload).expect("encode");
+    assert!(scheme.parse_credential(&overpaid_hdr).is_err());
+
+    let mut sig_only = json::Map::new();
+    sig_only.insert(
+        "signature".to_owned(),
+        Value::String("0xdeadbeef".to_owned()),
+    );
+    assert!(scheme.parse_credential(&encode_raw(sig_only)).is_err());
+
+    let mut malformed_val = json::Map::new();
+    malformed_val.insert(
+        "signature".to_owned(),
+        Value::String("0xdeadbeef".to_owned()),
+    );
+    malformed_val.insert(
+        "authorization".to_owned(),
+        json::json!({
+            "from": PAYER_A,
+            "to": PAY_TO,
+            "value": "not-a-number",
+            "validAfter": "1700000000",
+            "validBefore": "1900000000",
+            "nonce": "0x03"
+        }),
+    );
+    let mut underpaid_val = json::Map::new();
+    underpaid_val.insert(
+        "signature".to_owned(),
+        Value::String("0xdeadbeef".to_owned()),
+    );
+    underpaid_val.insert(
+        "authorization".to_owned(),
+        json::json!({
+            "from": PAYER_A,
+            "to": PAY_TO,
+            "value": "5000",
+            "validAfter": "1700000000",
+            "validBefore": "1900000000",
+            "nonce": "0x04"
+        }),
+    );
+    let err_fmt = scheme
+        .parse_credential(&encode_raw(malformed_val))
+        .expect_err("format error");
+    let err_range = scheme
+        .parse_credential(&encode_raw(underpaid_val))
+        .expect_err("range error");
+    assert_ne!(err_fmt.message(), err_range.message());
+}
+
+#[test]
+fn r2_f10_replay_keys_canonicalize_permit2_nonce_and_solana_base64() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let scheme = X402V2Scheme::new();
+    let mut p2_extra = json::Map::new();
+    p2_extra.insert(
+        "assetTransferMethod".to_owned(),
+        Value::String("permit2".to_owned()),
+    );
+    p2_extra.insert("name".to_owned(), Value::String("USDC".to_owned()));
+    p2_extra.insert("version".to_owned(), Value::String("2".to_owned()));
+    let mut p2_payload = json::Map::new();
+    p2_payload.insert(
+        "signature".to_owned(),
+        Value::String("0xdeadbeef".to_owned()),
+    );
+    p2_payload.insert(
+        "permit2Authorization".to_owned(),
+        json::json!({
+            "from": PAYER_A,
+            "nonce": "0001",
+            "permitted": { "token": BASE_SEPOLIA_USDC, "amount": "10000" },
+            "spender": PAY_TO,
+            "deadline": "1900000000",
+            "witness": { "to": PAY_TO }
+        }),
+    );
+    let p2_hdr = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: PaymentRequirements {
+            extra: Some(p2_extra),
+            ..evm_offer("10000", None)
+        },
+        payload: p2_payload,
+        extensions: None,
+    })
+    .expect("encode");
+    assert!(
+        scheme.parse_credential(&p2_hdr).is_err(),
+        "leading-zero Permit2 nonce must be rejected"
+    );
+
+    let svm_bytes = b"\xfb\xff\xfe\x01\x02\x03\x04\x05\x06\x07";
+    let svm_network = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+    let svm_fp = "11111111111111111111111111111111";
+    let make_svm = |tx: String| {
+        let mut extra = json::Map::new();
+        extra.insert("feePayer".to_owned(), Value::String(svm_fp.to_owned()));
+        let mut payload = json::Map::new();
+        payload.insert("transaction".to_owned(), Value::String(tx));
+        wire::encode_base64_json(&PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: None,
+            accepted: PaymentRequirements {
+                scheme: "exact".to_owned(),
+                network: svm_network.to_owned(),
+                amount: "10000".to_owned(),
+                asset: svm_fp.to_owned(),
+                pay_to: svm_fp.to_owned(),
+                max_timeout_seconds: 60,
+                extra: Some(extra),
+            },
+            payload,
+            extensions: None,
+        })
+        .expect("encode")
+    };
+    let cred_std = scheme
+        .parse_credential(&make_svm(codec::base64_encode(svm_bytes)))
+        .expect("std b64");
+    let cred_url = scheme
+        .parse_credential(&make_svm(codec::base64url_encode(svm_bytes)))
+        .expect("url b64");
+    assert_eq!(cred_std.replay_material, cred_url.replay_material);
+}
+
+#[test]
+fn r2_f14_f15_f16_f17_f18_settings_url_and_supported_validation() {
+    let base_valid = |fac_url: &str, api_prefix: &str| {
+        json::json!({
+            "scheme": "x402",
+            "facilitator_url": fac_url,
+            "facilitator_api_prefix": api_prefix,
+            "routes": [{
+                "path_prefix": "/paid",
+                "resource": { "url": "https://api.example/paid" },
+                "accepts": [{
+                    "scheme": "exact",
+                    "network": BASE_SEPOLIA,
+                    "amount": "10000",
+                    "asset": BASE_SEPOLIA_USDC,
+                    "payTo": PAY_TO,
+                    "maxTimeoutSeconds": 60,
+                    "extra": { "name": "USDC", "version": "2" }
+                }]
+            }]
+        })
+    };
+
+    let mut bad_res = base_valid("https://fac.example", "/v2/x402");
+    bad_res["routes"][0]["resource"]["unknownField"] = Value::Bool(true);
+    assert!(Settings::parse(&json::to_vec(&bad_res).expect("json")).is_err());
+
+    let mut bad_acc = base_valid("https://fac.example", "/v2/x402");
+    bad_acc["routes"][0]["accepts"][0]["unknownField"] = Value::Bool(true);
+    assert!(Settings::parse(&json::to_vec(&bad_acc).expect("json")).is_err());
+
+    let mut http_secret = base_valid("http://fac.example", "/v2/x402");
+    http_secret["facilitator_auth_secret"] = json::json!({ "$secret": 1 });
+    assert!(Settings::parse(&json::to_vec(&http_secret).expect("json")).is_err());
+
+    for bad_url in [
+        "https://fac.example\\evil",
+        "https://fac.example:0",
+        "https://fac.example:70000",
+        "https://[not-ipv6]/x",
+        "https://fac.example/a/../b",
+    ] {
+        let cfg = base_valid(bad_url, "/v2/x402");
+        assert!(
+            Settings::parse(&json::to_vec(&cfg).expect("json")).is_err(),
+            "bad URL must fail: {bad_url}"
+        );
+    }
+
+    let mut empty_scheme = base_valid("https://fac.example", "/v2/x402");
+    empty_scheme["outbound"] = json::json!({ "allowed_schemes": [""] });
+    assert!(Settings::parse(&json::to_vec(&empty_scheme).expect("json")).is_err());
+
+    let mut empty_asset = base_valid("https://fac.example", "/v2/x402");
+    empty_asset["outbound"] = json::json!({ "allowed_assets": [""] });
+    assert!(Settings::parse(&json::to_vec(&empty_asset).expect("json")).is_err());
+
+    let long_prefix = format!("/{}", "a".repeat(129));
+    let long_cfg = base_valid("https://fac.example", &long_prefix);
+    assert!(Settings::parse(&json::to_vec(&long_cfg).expect("json")).is_err());
+
+    let ok_cfg = Settings::parse(
+        &json::to_vec(&base_valid("https://fac.example", "/v2/x402")).expect("json"),
+    )
+    .expect("valid settings");
+    assert_eq!(
+        ok_cfg.supported_url(),
+        "https://fac.example/v2/x402/supported"
+    );
+
+    let v2_kind = wire::SupportedKind {
+        x402_version: 2,
+        scheme: "exact".to_owned(),
+        network: BASE_SEPOLIA.to_owned(),
+        extra: None,
+    };
+    assert!(
+        wire::validate_supported(&wire::SupportedResponse {
+            kinds: vec![],
+            extensions: vec![],
+            signers: std::collections::BTreeMap::new(),
+        })
+        .is_err()
+    );
+    assert!(
+        wire::validate_supported(&wire::SupportedResponse {
+            kinds: vec![wire::SupportedKind {
+                x402_version: 1,
+                scheme: "exact".to_owned(),
+                network: BASE_SEPOLIA.to_owned(),
+                extra: None,
+            }],
+            extensions: vec![],
+            signers: std::collections::BTreeMap::new(),
+        })
+        .is_err()
+    );
+    assert!(
+        wire::validate_supported(&wire::SupportedResponse {
+            kinds: vec![v2_kind.clone()],
+            extensions: vec![String::new()],
+            signers: std::collections::BTreeMap::new(),
+        })
+        .is_err()
+    );
+    let mut bad_key = std::collections::BTreeMap::new();
+    bad_key.insert("bad_key".to_owned(), vec!["0x1111".to_owned()]);
+    assert!(
+        wire::validate_supported(&wire::SupportedResponse {
+            kinds: vec![v2_kind.clone()],
+            extensions: vec![],
+            signers: bad_key,
+        })
+        .is_err()
+    );
+    let mut empty_list = std::collections::BTreeMap::new();
+    empty_list.insert("eip155:*".to_owned(), vec![]);
+    assert!(
+        wire::validate_supported(&wire::SupportedResponse {
+            kinds: vec![v2_kind],
+            extensions: vec![],
+            signers: empty_list,
+        })
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn r2_f20_f21_f25_escrow_oversized_challenge_head_dup_and_multi_vary() {
+    let escrow_route = RoutePolicy {
+        path_prefix: "/escrow".to_owned(),
+        methods: vec!["GET".to_owned()],
+        resource: ResourceInfo {
+            url: "http://127.0.0.1:4020/escrow".to_owned(),
+            description: None,
+            mime_type: None,
+            service_name: None,
+            tags: None,
+            icon_url: None,
+        },
+        accepts: vec![evm_offer("10000", Some("escrow"))],
+    };
+    let fac_esc = MockFacilitator::new(FaultMode::Normal);
+    let settle_esc = Arc::clone(&fac_esc.settle_calls);
+    let srv_esc = ResourceServer::new_x402(
+        Settings {
+            routes: vec![escrow_route],
+            ..settings_with_routes(vec![])
+        },
+        fac_esc,
+        MemoryReplayStore::new(),
+    );
+    let esc_sig = signed_header_with_flow(
+        PAYER_A,
+        "0xesc01",
+        "0xsigesc",
+        "10000",
+        Some("escrow"),
+        Some("http://127.0.0.1:4020/escrow"),
+        None,
+    );
+    let esc_resp = srv_esc
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/escrow".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), esc_sig)],
+            },
+            |_| async { unreachable!("escrow must fail closed before handler") },
+        )
+        .await;
+    assert_eq!(esc_resp.status, 500);
+    assert_eq!(settle_esc.load(Ordering::SeqCst), 0);
+
+    let big_route = RoutePolicy {
+        path_prefix: "/big".to_owned(),
+        methods: vec!["GET".to_owned()],
+        resource: ResourceInfo {
+            url: "http://127.0.0.1:4020/big".to_owned(),
+            description: Some("x".repeat(9000)),
+            mime_type: None,
+            service_name: None,
+            tags: None,
+            icon_url: None,
+        },
+        accepts: vec![evm_offer("10000", None)],
+    };
+    let srv_big = ResourceServer::new_x402(
+        Settings {
+            routes: vec![big_route],
+            ..settings_with_routes(vec![])
+        },
+        MockFacilitator::new(FaultMode::Normal),
+        MemoryReplayStore::new(),
+    );
+    let big_resp = srv_big
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/big".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![],
+            },
+            |_| async { unreachable!("unpaid must not reach handler") },
+        )
+        .await;
+    assert_eq!(big_resp.status, 500);
+
+    let srv = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        MockFacilitator::new(FaultMode::Normal),
+        MemoryReplayStore::new(),
+    );
+    let dup_head = srv
+        .handle(
+            &HttpRequest {
+                method: "HEAD".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![
+                    (HEADER_PAYMENT_SIGNATURE.to_owned(), "a".to_owned()),
+                    (HEADER_PAYMENT_SIGNATURE.to_owned(), "b".to_owned()),
+                ],
+            },
+            |_| async { unreachable!("dup HEAD must not reach handler") },
+        )
+        .await;
+    assert_eq!(dup_head.status, 400);
+    assert!(dup_head.body.is_empty());
+
+    let vary_sig = signed_header(PAYER_A, "0xvary01", "0xsigvary", "10000", None, None);
+    let vary_resp = srv
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), vary_sig)],
+            },
+            |_| async {
+                HttpResponse {
+                    status: 200,
+                    headers: vec![
+                        ("vary".to_owned(), "Accept-Encoding".to_owned()),
+                        ("vary".to_owned(), "Accept-Language".to_owned()),
+                    ],
+                    body: b"ok".to_vec(),
+                }
+            },
+        )
+        .await;
+    assert_eq!(vary_resp.status, 200);
+    let vary_joined = vary_resp
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("vary"))
+        .map(|(_, v)| v.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(vary_joined.contains("Accept-Encoding"));
+    assert!(vary_joined.contains("Accept-Language"));
+    assert!(vary_joined.contains(HEADER_PAYMENT_SIGNATURE));
 }

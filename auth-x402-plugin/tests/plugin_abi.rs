@@ -156,6 +156,11 @@ static TEST_HOST: Host = host::<TestCrypto>();
 enum FetchScenario {
     VerifyOk,
     VerifyOkOmittedPayer,
+    VerifyOkSettle500,
+    VerifyOkSettlePendingEmptyPayer,
+    VerifyOkSettlePartial,
+    VerifyMismatchPayer,
+    VerifyColonPayer,
     VerifyInvalid,
     SettleOk,
     SettlePending,
@@ -253,6 +258,41 @@ impl Needs for FakeNeeds {
                     )
                 }
             }
+            FetchScenario::VerifyOkSettle500 => {
+                if n.url.ends_with("/v2/x402/verify") {
+                    (200, br#"{"isValid":true,"payer":"0x857b06519E91e3A54538791bDbb0E22373e36b66"}"#)
+                } else {
+                    (500, b"settle boom")
+                }
+            }
+            FetchScenario::VerifyOkSettlePendingEmptyPayer => {
+                if n.url.ends_with("/v2/x402/verify") {
+                    (200, br#"{"isValid":true,"payer":"0x857b06519E91e3A54538791bDbb0E22373e36b66"}"#)
+                } else {
+                    (
+                        200,
+                        br#"{"success":false,"errorReason":"settlement_pending","transaction":"0xabcdef1234567890","network":"eip155:84532","payer":""}"#,
+                    )
+                }
+            }
+            FetchScenario::VerifyOkSettlePartial => {
+                if n.url.ends_with("/v2/x402/verify") {
+                    (200, br#"{"isValid":true,"payer":"0x857b06519E91e3A54538791bDbb0E22373e36b66"}"#)
+                } else {
+                    (
+                        200,
+                        br#"{"success":true,"transaction":"0xabcdef1234567890","network":"eip155:84532","payer":"0x857b06519E91e3A54538791bDbb0E22373e36b66","amount":"4200"}"#,
+                    )
+                }
+            }
+            FetchScenario::VerifyMismatchPayer => (
+                200,
+                br#"{"isValid":true,"payer":"0x9999999999999999999999999999999999999999"}"#,
+            ),
+            FetchScenario::VerifyColonPayer => (
+                200,
+                br#"{"isValid":true,"payer":"bad:payer"}"#,
+            ),
             FetchScenario::VerifyInvalid => {
                 (200, br#"{"isValid":false,"invalidReason":"insufficient_funds"}"#)
             }
@@ -423,16 +463,21 @@ fn signed_payment_header(amount: &str) -> String {
     signed_payment_header_with("10000", amount, "0x01020304", PAYER, None)
 }
 
-fn signed_payment_header_with(
+fn signed_payment_header_full(
+    scheme: &str,
     accepted_amount: &str,
     auth_value: &str,
     nonce: &str,
     from: &str,
+    flow: Option<&str>,
     payment_id: Option<&str>,
 ) -> String {
     let mut extra = json::Map::new();
     extra.insert("name".to_owned(), Value::String("USDC".to_owned()));
     extra.insert("version".to_owned(), Value::String("2".to_owned()));
+    if let Some(f) = flow {
+        extra.insert("paymentFlow".to_owned(), Value::String(f.to_owned()));
+    }
     let mut payload_map = json::Map::new();
     payload_map.insert(
         "signature".to_owned(),
@@ -461,7 +506,7 @@ fn signed_payment_header_with(
         x402_version: X402_VERSION,
         resource: None,
         accepted: PaymentRequirements {
-            scheme: "exact".to_owned(),
+            scheme: scheme.to_owned(),
             network: BASE_SEPOLIA.to_owned(),
             amount: accepted_amount.to_owned(),
             asset: BASE_SEPOLIA_USDC.to_owned(),
@@ -473,6 +518,24 @@ fn signed_payment_header_with(
         extensions,
     };
     wire::encode_base64_json(&payload).expect("encode payment")
+}
+
+fn signed_payment_header_with(
+    accepted_amount: &str,
+    auth_value: &str,
+    nonce: &str,
+    from: &str,
+    payment_id: Option<&str>,
+) -> String {
+    signed_payment_header_full(
+        "exact",
+        accepted_amount,
+        auth_value,
+        nonce,
+        from,
+        None,
+        payment_id,
+    )
 }
 
 #[test]
@@ -642,7 +705,7 @@ async fn verify_io_authorization_and_upfront_and_refresh_and_outbound() {
             }
             assert_eq!(
                 subj.as_deref(),
-                Some("x402:eip155:84532:0x857b06519E91e3A54538791bDbb0E22373e36b66")
+                Some("x402:eip155:84532:0x857b06519e91e3a54538791bdbb0e22373e36b66")
             );
             assert_eq!(tx_claim.as_deref(), Some("0xabcdef1234567890"));
             assert!(stripped, "must strip payment-signature header");
@@ -698,7 +761,15 @@ async fn verify_io_authorization_and_upfront_and_refresh_and_outbound() {
 
     // 4. Upfront flow: verify_io calls /settle, emits x402.transaction, and rejects settlement_pending.
     let proxy_up = open_proxy(valid_config_json(Some("upfront")), 11);
-    let sig_up_ok = signed_payment_header_with("10000", "10000", "0x01020307", PAYER, None);
+    let sig_up_ok = signed_payment_header_full(
+        "exact",
+        "10000",
+        "10000",
+        "0x01020307",
+        PAYER,
+        Some("upfront"),
+        None,
+    );
     let hdr_up_ok = [Pair {
         name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
         value: busbar_plugin_sdk::types::Bytes::new(sig_up_ok.as_bytes()),
@@ -729,7 +800,15 @@ async fn verify_io_authorization_and_upfront_and_refresh_and_outbound() {
         other => panic!("expected Identity, got {other:?}"),
     }
 
-    let sig_up_pend = signed_payment_header_with("10000", "10000", "0x01020308", PAYER, None);
+    let sig_up_pend = signed_payment_header_full(
+        "exact",
+        "10000",
+        "10000",
+        "0x01020308",
+        PAYER,
+        Some("upfront"),
+        None,
+    );
     let hdr_up_pend = [Pair {
         name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
         value: busbar_plugin_sdk::types::Bytes::new(sig_up_pend.as_bytes()),
@@ -1035,4 +1114,320 @@ async fn verify_io_blocks_payment_identifier_replay_and_ignores_unverified_payer
     let ans2 = proxy.verify_io(&mut drv2, buf2).await.expect("verify_io");
     assert_eq!(ans2.answer().status, Status::REFUSED);
     assert_eq!(needs_ok.fetches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn verify_io_post_verify_settle_500_and_empty_payer_pending_mark_pending() {
+    let proxy = open_proxy(valid_config_json(None), 15);
+    let sig_500 = signed_payment_header_with("10000", "10000", "0xsettle500", PAYER, None);
+    let hdr_500 = [Pair {
+        name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+        value: busbar_plugin_sdk::types::Bytes::new(sig_500.as_bytes()),
+    }];
+    let auth_500 = acodec::AuthIn {
+        method: "GET",
+        path: "/paid",
+        query: "",
+        authority: "api.example",
+        headers: &hdr_500,
+        peer: "127.0.0.1",
+        tls_peer_cert: &[],
+        body: &[],
+        now_s: 1_800_000_000,
+    };
+    let mut buf = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_verify_io(&mut buf, &auth_500, None).expect("encode");
+    let needs_500 = FakeNeeds::new(FetchScenario::VerifyOkSettle500);
+    let mut drv = Driver::new(&needs_500, make_caller(15));
+    let ans = proxy.verify_io(&mut drv, buf).await.expect("verify_io");
+    assert_eq!(ans.answer().status, Status::FAILED);
+
+    let mut retry_buf = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_verify_io(&mut retry_buf, &auth_500, None).expect("encode");
+    let needs_retry = FakeNeeds::new(FetchScenario::VerifyOk);
+    let mut drv_retry = Driver::new(&needs_retry, make_caller(15));
+    let retry_ans = proxy
+        .verify_io(&mut drv_retry, retry_buf)
+        .await
+        .expect("verify_io");
+    assert_eq!(retry_ans.answer().status, Status::REFUSED);
+    assert_eq!(needs_retry.fetches.load(Ordering::SeqCst), 0);
+
+    let sig_pend = signed_payment_header_with("10000", "10000", "0xpendempty", PAYER, None);
+    let hdr_pend = [Pair {
+        name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+        value: busbar_plugin_sdk::types::Bytes::new(sig_pend.as_bytes()),
+    }];
+    let auth_pend = acodec::AuthIn {
+        headers: &hdr_pend,
+        ..auth_500
+    };
+    let mut buf_p = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_verify_io(&mut buf_p, &auth_pend, None).expect("encode");
+    let needs_p = FakeNeeds::new(FetchScenario::VerifyOkSettlePendingEmptyPayer);
+    let mut drv_p = Driver::new(&needs_p, make_caller(15));
+    let ans_p = proxy.verify_io(&mut drv_p, buf_p).await.expect("verify_io");
+    assert_eq!(ans_p.answer().status, Status::REFUSED);
+    let (_, reason) = ans_p.answer().fail().expect("fail reason");
+    assert_eq!(reason, "settlement_pending");
+
+    let mut retry_p = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_verify_io(&mut retry_p, &auth_pend, None).expect("encode");
+    let needs_rp = FakeNeeds::new(FetchScenario::VerifyOk);
+    let mut drv_rp = Driver::new(&needs_rp, make_caller(15));
+    let ans_rp = proxy
+        .verify_io(&mut drv_rp, retry_p)
+        .await
+        .expect("verify_io");
+    assert_eq!(ans_rp.answer().status, Status::REFUSED);
+    assert_eq!(needs_rp.fetches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn verify_io_rejects_payer_hint_mismatch_and_invalid_payer_chars() {
+    let proxy = open_proxy(valid_config_json(None), 16);
+    for (nonce, scenario) in [
+        ("0xmismatch1", FetchScenario::VerifyMismatchPayer),
+        ("0xcolon1", FetchScenario::VerifyColonPayer),
+    ] {
+        let sig = signed_payment_header_with("10000", "10000", nonce, PAYER, None);
+        let hdr = [Pair {
+            name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+            value: busbar_plugin_sdk::types::Bytes::new(sig.as_bytes()),
+        }];
+        let auth_in = acodec::AuthIn {
+            method: "GET",
+            path: "/paid",
+            query: "",
+            authority: "api.example",
+            headers: &hdr,
+            peer: "127.0.0.1",
+            tls_peer_cert: &[],
+            body: &[],
+            now_s: 1_800_000_000,
+        };
+        let mut buf = BufQueues::global().acquire(OUT_MAX);
+        acodec::encode_verify_io(&mut buf, &auth_in, None).expect("encode");
+        let needs = FakeNeeds::new(scenario);
+        let mut drv = Driver::new(&needs, make_caller(16));
+        let ans = proxy.verify_io(&mut drv, buf).await.expect("verify_io");
+        assert_eq!(ans.answer().status, Status::REFUSED);
+    }
+}
+
+#[tokio::test]
+async fn outbound_rejects_solana_and_unsigned_evm_and_canonicalizes_header() {
+    let svm_network = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+    let svm_fp = "11111111111111111111111111111111";
+    let cfg = json::to_vec(&json::json!({
+        "scheme": "x402",
+        "facilitator_url": "http://127.0.0.1:4021",
+        "facilitator_api_prefix": "/v2/x402",
+        "replay_ttl_s": 300,
+        "routes": [],
+        "outbound": {
+            "max_amount_per_request": "20000",
+            "allowed_networks": [BASE_SEPOLIA, svm_network],
+            "allowed_assets": [BASE_SEPOLIA_USDC, svm_fp],
+            "allowed_schemes": ["exact"]
+        }
+    }))
+    .expect("cfg");
+    let proxy = open_proxy(cfg, 17);
+    let needs = FakeNeeds::new(FetchScenario::VerifyOk);
+
+    let send_outbound = |hdr_val: String| {
+        let pair = [Pair {
+            name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+            value: busbar_plugin_sdk::types::Bytes::new(hdr_val.as_bytes()),
+        }];
+        let out_in = acodec::UpstreamIn {
+            method: "POST",
+            url: "https://upstream.example/paid",
+            headers: acodec::Head::Pairs(&pair),
+            body_sha256: None,
+            caller_cred: &[],
+            scope: None,
+            caller_grant: None,
+            min_valid_s: 0,
+            framed: false,
+            challenge_status: None,
+            challenge_headers: &[],
+        };
+        let mut buf = BufQueues::global().acquire(OUT_MAX);
+        acodec::encode_outbound(&mut buf, &out_in).expect("encode");
+        buf
+    };
+
+    let svm_payload = PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: PaymentRequirements {
+            scheme: "exact".to_owned(),
+            network: svm_network.to_owned(),
+            amount: "10000".to_owned(),
+            asset: svm_fp.to_owned(),
+            pay_to: svm_fp.to_owned(),
+            max_timeout_seconds: 60,
+            extra: Some({
+                let mut m = json::Map::new();
+                m.insert("feePayer".to_owned(), Value::String(svm_fp.to_owned()));
+                m
+            }),
+        },
+        payload: {
+            let mut m = json::Map::new();
+            m.insert(
+                "transaction".to_owned(),
+                Value::String(busbar_plugin_sdk::codec::base64_encode(b"svm-tx")),
+            );
+            m
+        },
+        extensions: None,
+    };
+    let mut drv1 = Driver::new(&needs, make_caller(17));
+    let ans_svm = proxy
+        .outbound(
+            &mut drv1,
+            send_outbound(wire::encode_base64_json(&svm_payload).expect("encode")),
+        )
+        .await
+        .expect("outbound");
+    assert_eq!(ans_svm.answer().status, Status::REFUSED);
+
+    let unsigned_evm = PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: PaymentRequirements {
+            scheme: "exact".to_owned(),
+            network: BASE_SEPOLIA.to_owned(),
+            amount: "10000".to_owned(),
+            asset: BASE_SEPOLIA_USDC.to_owned(),
+            pay_to: PAY_TO.to_owned(),
+            max_timeout_seconds: 60,
+            extra: Some({
+                let mut m = json::Map::new();
+                m.insert("name".to_owned(), Value::String("USDC".to_owned()));
+                m.insert("version".to_owned(), Value::String("2".to_owned()));
+                m
+            }),
+        },
+        payload: {
+            let mut m = json::Map::new();
+            m.insert(
+                "authorization".to_owned(),
+                json::json!({
+                    "from": PAYER,
+                    "to": PAY_TO,
+                    "value": "10000",
+                    "validAfter": "1700000000",
+                    "validBefore": "1900000000",
+                    "nonce": "0xunsigned"
+                }),
+            );
+            m
+        },
+        extensions: None,
+    };
+    let mut drv2 = Driver::new(&needs, make_caller(17));
+    let ans_unsig = proxy
+        .outbound(
+            &mut drv2,
+            send_outbound(wire::encode_base64_json(&unsigned_evm).expect("encode")),
+        )
+        .await
+        .expect("outbound");
+    assert_eq!(ans_unsig.answer().status, Status::REFUSED);
+
+    let valid_sig = signed_payment_header_with("10000", "10000", "0xcrlf01", PAYER, None);
+    let mut drv3 = Driver::new(&needs, make_caller(17));
+    let ans_crlf = proxy
+        .outbound(&mut drv3, send_outbound(format!("\r\n{valid_sig}")))
+        .await
+        .expect("outbound");
+    assert_eq!(ans_crlf.answer().status, Status::REFUSED);
+
+    let decoded_json =
+        busbar_plugin_sdk::codec::base64_decode(valid_sig.as_bytes()).expect("decode");
+    let padded_json = format!(
+        "  {}  ",
+        core::str::from_utf8(decoded_json.as_slice()).expect("utf8")
+    );
+    let padded_hdr = busbar_plugin_sdk::codec::base64_encode(padded_json.as_bytes());
+    let mut drv4 = Driver::new(&needs, make_caller(17));
+    let ans_canon = proxy
+        .outbound(&mut drv4, send_outbound(padded_hdr.clone()))
+        .await
+        .expect("outbound");
+    let view = ans_canon.answer();
+    assert_eq!(view.status, Status::OK);
+    let parsed_out = acodec::decode_outbound(view.records(), false).expect("decode outbound");
+    let (_, emitted) = parsed_out
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(HEADER_PAYMENT_SIGNATURE))
+        .expect("emitted header");
+    let emitted_str = core::str::from_utf8(emitted.as_ref()).expect("utf8");
+    assert_ne!(emitted_str, padded_hdr);
+    assert_eq!(emitted_str, valid_sig);
+}
+
+#[tokio::test]
+async fn verify_io_upto_emits_settled_amount_claim() {
+    let cfg = json::to_vec(&json::json!({
+        "scheme": "x402",
+        "facilitator_url": "http://127.0.0.1:4021",
+        "facilitator_api_prefix": "/v2/x402",
+        "replay_ttl_s": 300,
+        "routes": [{
+            "path_prefix": "/paid",
+            "methods": ["GET"],
+            "resource": { "url": "https://api.example/paid" },
+            "accepts": [{
+                "scheme": "upto",
+                "network": BASE_SEPOLIA,
+                "amount": "10000",
+                "asset": BASE_SEPOLIA_USDC,
+                "payTo": PAY_TO,
+                "maxTimeoutSeconds": 60,
+                "extra": { "name": "USDC", "version": "2" }
+            }]
+        }]
+    }))
+    .expect("cfg");
+    let proxy = open_proxy(cfg, 18);
+    let sig = signed_payment_header_full("upto", "10000", "10000", "0xupto01", PAYER, None, None);
+    let hdr = [Pair {
+        name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+        value: busbar_plugin_sdk::types::Bytes::new(sig.as_bytes()),
+    }];
+    let auth_in = acodec::AuthIn {
+        method: "GET",
+        path: "/paid",
+        query: "",
+        authority: "api.example",
+        headers: &hdr,
+        peer: "127.0.0.1",
+        tls_peer_cert: &[],
+        body: &[],
+        now_s: 1_800_000_000,
+    };
+    let mut buf = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_verify_io(&mut buf, &auth_in, None).expect("encode");
+    let needs = FakeNeeds::new(FetchScenario::VerifyOkSettlePartial);
+    let mut drv = Driver::new(&needs, make_caller(18));
+    let ans = proxy.verify_io(&mut drv, buf).await.expect("verify_io");
+    let view = ans.answer();
+    assert_eq!(view.status, Status::OK);
+    let decoded = acodec::decode_verify_ok(view.records()).expect("decode");
+    match decoded {
+        acodec::VerifyRead::Identity(id) => {
+            let amt = Records::new(id.recs.as_slice())
+                .flatten()
+                .find(|r| r.tag == g::ID_CLAIM && matches!(r.pair(), Ok(("x402.amount", _))))
+                .and_then(|r| r.pair().ok().map(|(_, v)| v.to_vec()));
+            assert_eq!(amt.as_deref(), Some(b"4200".as_slice()));
+        }
+        other => panic!("expected Identity, got {other:?}"),
+    }
 }
