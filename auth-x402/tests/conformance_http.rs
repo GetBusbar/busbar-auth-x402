@@ -1518,10 +1518,23 @@ fn r2_f07_validate_requirements_accepts_evm_exact_permit2_without_eip712_domain(
 }
 
 fn valid_solana_tx(sig0_byte: u8, message_tail: &[u8]) -> Vec<u8> {
-    let mut tx = Vec::with_capacity(1 + 64 + 3 + message_tail.len());
+    assert!(
+        message_tail.len() < 0x80,
+        "test helper expects short instruction data"
+    );
+    let mut tx = Vec::with_capacity(1 + 64 + 3 + 1 + 64 + 32 + 1 + 1 + 2 + 1 + message_tail.len());
     tx.push(1);
     tx.extend_from_slice(&[sig0_byte; 64]);
+    // Legacy header: 1 required signature, 0 readonly signed, 1 readonly unsigned.
     tx.extend_from_slice(&[1, 0, 1]);
+    // account_keys: 2 keys (writable signer 0, readonly unsigned program 1).
+    tx.push(2);
+    tx.extend_from_slice(&[0x11; 32]);
+    tx.extend_from_slice(&[0x22; 32]);
+    // recent_blockhash (32 bytes).
+    tx.extend_from_slice(&[0x33; 32]);
+    // instructions: 1 instruction invoking program index 1 with account index 0 and data tail.
+    tx.extend_from_slice(&[1, 1, 1, 0, message_tail.len() as u8]);
     tx.extend_from_slice(message_tail);
     tx
 }
@@ -3828,5 +3841,160 @@ fn r3_cov_inbound_escrow_rejected_at_settings() {
     assert!(
         settings.validate().is_err(),
         "inbound escrow route must be rejected by Settings::validate"
+    );
+}
+
+#[test]
+fn r4_red_sec1_solana_rejects_trailing_bytes_and_noncanonical_compact_u16() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let scheme = X402V2Scheme::new();
+    let svm_network = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+    let svm_fp = "11111111111111111111111111111111";
+    let make_svm_hdr = |tx: &[u8]| {
+        let mut extra = json::Map::new();
+        extra.insert("feePayer".to_owned(), Value::String(svm_fp.to_owned()));
+        let mut payload = json::Map::new();
+        payload.insert(
+            "transaction".to_owned(),
+            Value::String(codec::base64_encode(tx)),
+        );
+        wire::encode_base64_json(&PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: None,
+            accepted: PaymentRequirements {
+                scheme: "exact".to_owned(),
+                network: svm_network.to_owned(),
+                amount: "10000".to_owned(),
+                asset: svm_fp.to_owned(),
+                pay_to: svm_fp.to_owned(),
+                max_timeout_seconds: 60,
+                extra: Some(extra),
+            },
+            payload,
+            extensions: None,
+        })
+        .expect("encode")
+    };
+
+    // Valid legacy tx with appended trailing byte must be rejected.
+    let mut legacy_trailing = valid_solana_tx(0x00, b"svm-tail");
+    legacy_trailing.push(0xde);
+    assert!(
+        scheme
+            .parse_credential(&make_svm_hdr(&legacy_trailing))
+            .is_err(),
+        "legacy Solana transaction with trailing bytes must be rejected"
+    );
+
+    // Valid legacy tx using non-canonical compact-u16 [0x82, 0x00] for account_keys count (2).
+    let mut noncanon_keys = vec![1u8];
+    noncanon_keys.extend_from_slice(&[0x00; 64]);
+    noncanon_keys.extend_from_slice(&[1, 0, 1]);
+    noncanon_keys.extend_from_slice(&[0x82, 0x00]);
+    noncanon_keys.extend_from_slice(&[0x11; 32]);
+    noncanon_keys.extend_from_slice(&[0x22; 32]);
+    noncanon_keys.extend_from_slice(&[0x33; 32]);
+    noncanon_keys.extend_from_slice(&[1, 1, 1, 0, 4, 1, 2, 3, 4]);
+    assert!(
+        scheme
+            .parse_credential(&make_svm_hdr(&noncanon_keys))
+            .is_err(),
+        "Solana transaction with non-canonical internal compact-u16 must be rejected"
+    );
+
+    // Valid v0 tx with appended trailing byte must be rejected.
+    let mut v0_trailing = vec![1u8];
+    v0_trailing.extend_from_slice(&[0x00; 64]);
+    v0_trailing.extend_from_slice(&[0x80, 1, 0, 1, 2]);
+    v0_trailing.extend_from_slice(&[0x11; 32]);
+    v0_trailing.extend_from_slice(&[0x22; 32]);
+    v0_trailing.extend_from_slice(&[0x33; 32]);
+    v0_trailing.extend_from_slice(&[1, 1, 1, 0, 4, 1, 2, 3, 4, 0, 0x01]);
+    assert!(
+        scheme
+            .parse_credential(&make_svm_hdr(&v0_trailing))
+            .is_err(),
+        "v0 Solana transaction with trailing bytes must be rejected"
+    );
+}
+
+#[test]
+fn r4_red_res1_commit_on_inflight_purges_expired_receipt_bytes() {
+    use busbar_auth_x402::resource::ReplayStore;
+
+    let store = MemoryReplayStore::with_limits(2, 5_000);
+    let resp = SettleResponse {
+        success: true,
+        error_reason: None,
+        error_message: Some("x".repeat(7_800)),
+        payer: Some(PAYER_A.to_owned()),
+        transaction: TX_HASH.to_owned(),
+        network: BASE_SEPOLIA.to_owned(),
+        amount: Some("10000".to_owned()),
+        extensions: None,
+    };
+    let size = json::to_vec(&resp).expect("json").len();
+    assert!(size <= 8 * 1024, "test receipt must fit per-entry limit");
+
+    let mut filled = 0usize;
+    for i in 0..3_000 {
+        let key = format!("exp:{i}");
+        assert!(store.claim(&key));
+        store.commit(&key, resp.clone());
+        if store.get_committed(&key).is_none() {
+            break;
+        }
+        filled += 1;
+    }
+    assert!(
+        filled > 0 && filled < 3_000,
+        "expected receipt cache to fill (filled={filled})"
+    );
+
+    assert!(store.claim("inflight-after-expiry"));
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    store.commit("inflight-after-expiry", resp);
+    assert!(
+        store.get_committed("inflight-after-expiry").is_some(),
+        "expired receipt bytes must be purged before checking budget on InFlight -> Committed"
+    );
+}
+
+#[test]
+fn r4_red_res2_commit_pair_bills_shared_receipt_arc_once() {
+    use busbar_auth_x402::resource::ReplayStore;
+
+    let store = MemoryReplayStore::with_limits(60, 5_000);
+    let resp = SettleResponse {
+        success: true,
+        error_reason: None,
+        error_message: Some("y".repeat(7_800)),
+        payer: Some(PAYER_A.to_owned()),
+        transaction: TX_HASH.to_owned(),
+        network: BASE_SEPOLIA.to_owned(),
+        amount: Some("10000".to_owned()),
+        extensions: None,
+    };
+    let size = json::to_vec(&resp).expect("json").len();
+    assert!(
+        size <= 8 * 1024 && size * 1_500 <= 16 * 1024 * 1024 && size * 3_000 > 16 * 1024 * 1024,
+        "test receipt size {size} must fit 1500x but exceed 3000x"
+    );
+
+    for i in 0..1_500 {
+        let p = format!("p:{i}");
+        let s = format!("s:{i}");
+        assert!(store.claim_pair_checked(&p, Some(&s)).is_ok());
+        store.commit_pair(&p, Some(&s), resp.clone());
+    }
+    assert!(
+        store.get_committed("p:1499").is_some(),
+        "primary receipt must remain cached when shared Arc fits once"
+    );
+    assert!(
+        store.get_committed("s:1499").is_some(),
+        "secondary receipt must remain cached when shared Arc fits once"
     );
 }
