@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-auth-x402-plugin"
+version = "1.6.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "First-party signed kind:auth plugin cdylib for the x402 v2 payment auth module (`module: x402`)."
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+dropped-in = []
+
+[dependencies]
+busbar-auth-x402 = { path = "../auth-x402" }
+busbar-plugin-sdk = { workspace = true }
+
+[dev-dependencies]
+busbar-auth-x402 = { path = "../auth-x402", features = ["golden"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

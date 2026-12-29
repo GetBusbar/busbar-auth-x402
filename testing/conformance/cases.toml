@@ -1,0 +1,74 @@
+# Conformance cases for busbar-auth-x402 (format busbar.conformance.cases/1).
+format = "busbar.conformance.cases/1"
+kind = "auth"
+
+[source]
+dir = "../.."
+
+[image]
+former_names = ["x402"]
+
+[describe]
+name = "busbar-auth-x402"
+schema = true
+absent_items = [0x0180]
+
+# D_CARRIER (payment-signature)
+[[describe.items]]
+tag = 391
+
+[[open]]
+name = "valid x402 v2 configuration opens"
+settings = { scheme = "x402", facilitator_url = "https://facilitator.example.com", facilitator_api_prefix = "/v2/x402", replay_ttl_s = 300, routes = [{ path_prefix = "/paid", methods = ["GET", "POST"], resource = { url = "https://api.example/paid", description = "Paid endpoint", mimeType = "application/json" }, accepts = [{ scheme = "exact", network = "eip155:84532", amount = "10000", asset = "0x036CbD53842c5426634e7929541eC2318f3dCF7e", payTo = "0x209693Bc6afc0C5328bA36FaF03C514EF312287C", maxTimeoutSeconds = 60, extra = { name = "USDC", version = "2" } }] }] }
+expect = "ok"
+
+[[open]]
+name = "non-CAIP-2 network id is refused"
+settings = { scheme = "x402", facilitator_url = "https://facilitator.example.com", routes = [{ path_prefix = "/paid", methods = ["GET"], resource = { url = "https://api.example/paid" }, accepts = [{ scheme = "exact", network = "base-sepolia", amount = "10000", asset = "0x036CbD53842c5426634e7929541eC2318f3dCF7e", payTo = "0x209693Bc6afc0C5328bA36FaF03C514EF312287C", maxTimeoutSeconds = 60 }] }] }
+expect = "config"
+code = "R_CONFIG"
+
+[[auth]]
+name = "x402 v2 payment-signature verification and fail-closed refusals"
+settings = { scheme = "x402", facilitator_url = "https://facilitator.example.com", facilitator_api_prefix = "/v2/x402", replay_ttl_s = 300, routes = [{ path_prefix = "/paid", methods = ["GET", "POST"], resource = { url = "https://api.example/paid", description = "Paid endpoint", mimeType = "application/json" }, accepts = [{ scheme = "exact", network = "eip155:84532", amount = "10000", asset = "0x036CbD53842c5426634e7929541eC2318f3dCF7e", payTo = "0x209693Bc6afc0C5328bA36FaF03C514EF312287C", maxTimeoutSeconds = 60, extra = { name = "USDC", version = "2" } }] }] }
+[auth.needs]
+fetch = [
+  { method = "POST", url = "https://facilitator.example.com/v2/x402/verify", status = 200, body = '{"isValid":true,"payer":"0x857b06519E91e3A54538791bDbb0E22373e36b66"}' },
+  { method = "POST", url = "https://facilitator.example.com/v2/x402/settle", status = 200, body = '{"success":true,"transaction":"0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef","network":"eip155:84532","payer":"0x857b06519E91e3A54538791bDbb0E22373e36b66"}' },
+]
+
+[[auth.cases]]
+method = "GET"
+path = "/paid"
+authority = "api.example"
+peer = "203.0.113.9:4000"
+now_s = 1800000000
+headers = [["payment-signature", "eyJ4NDAyVmVyc2lvbiI6MiwiYWNjZXB0ZWQiOnsic2NoZW1lIjoiZXhhY3QiLCJuZXR3b3JrIjoiZWlwMTU1Ojg0NTMyIiwiYW1vdW50IjoiMTAwMDAiLCJhc3NldCI6IjB4MDM2Q2JENTM4NDJjNTQyNjYzNGU3OTI5NTQxZUMyMzE4ZjNkQ0Y3ZSIsInBheVRvIjoiMHgyMDk2OTNCYzZhZmMwQzUzMjhiQTM2RmFGMDNDNTE0RUYzMTIyODdDIiwibWF4VGltZW91dFNlY29uZHMiOjYwLCJleHRyYSI6eyJuYW1lIjoiVVNEQyIsInZlcnNpb24iOiIyIn19LCJwYXlsb2FkIjp7InNpZ25hdHVyZSI6IjB4ZGVhZGJlZWYiLCJhdXRob3JpemF0aW9uIjp7ImZyb20iOiIweDg1N2IwNjUxOUU5MWUzQTU0NTM4NzkxYkRiYjBFMjIzNzNlMzZiNjYiLCJ0byI6IjB4MjA5NjkzQmM2YWZjMEM1MzI4YkEzNkZhRjAzQzUxNEVGMzEyMjg3QyIsInZhbHVlIjoiMTAwMDAiLCJ2YWxpZEFmdGVyIjoiMTcwMDAwMDAwMCIsInZhbGlkQmVmb3JlIjoiMTkwMDAwMDAwMCIsIm5vbmNlIjoiMHgwMTAyMDMwNCJ9fX0="]]
+expect = { subject = "x402:eip155:84532:0x857b06519e91e3a54538791bdbb0e22373e36b66" }
+
+[[auth.cases]]
+method = "GET"
+path = "/paid"
+authority = "api.example"
+peer = "203.0.113.9:4000"
+now_s = 1800000000
+headers = []
+expect = "not-mine"
+
+[[auth.cases]]
+method = "GET"
+path = "/paid"
+authority = "api.example"
+peer = "203.0.113.9:4000"
+now_s = 1800000000
+headers = [["payment-signature", "not-valid-base64!!!"]]
+expect = { rejected = "BAD_CREDENTIAL" }
+
+[[auth.cases]]
+method = "HEAD"
+path = "/paid"
+authority = "api.example"
+peer = "203.0.113.9:4000"
+now_s = 1800000000
+headers = [["payment-signature", "eyJ4NDAyVmVyc2lvbiI6MiwiYWNjZXB0ZWQiOnsic2NoZW1lIjoiZXhhY3QiLCJuZXR3b3JrIjoiZWlwMTU1Ojg0NTMyIiwiYW1vdW50IjoiMTAwMDAiLCJhc3NldCI6IjB4MDM2Q2JENTM4NDJjNTQyNjYzNGU3OTI5NTQxZUMyMzE4ZjNkQ0Y3ZSIsInBheVRvIjoiMHgyMDk2OTNCYzZhZmMwQzUzMjhiQTM2RmFGMDNDNTE0RUYzMTIyODdDIiwibWF4VGltZW91dFNlY29uZHMiOjYwLCJleHRyYSI6eyJuYW1lIjoiVVNEQyIsInZlcnNpb24iOiIyIn19LCJwYXlsb2FkIjp7InNpZ25hdHVyZSI6IjB4ZGVhZGJlZWYiLCJhdXRob3JpemF0aW9uIjp7ImZyb20iOiIweDg1N2IwNjUxOUU5MWUzQTU0NTM4NzkxYkRiYjBFMjIzNzNlMzZiNjYiLCJ0byI6IjB4MjA5NjkzQmM2YWZjMEM1MzI4YkEzNkZhRjAzQzUxNEVGMzEyMjg3QyIsInZhbHVlIjoiMTAwMDAiLCJ2YWxpZEFmdGVyIjoiMTcwMDAwMDAwMCIsInZhbGlkQmVmb3JlIjoiMTkwMDAwMDAwMCIsIm5vbmNlIjoiMHgwMTAyMDMwOSJ9fX0="]]
+expect = { rejected = "BAD_CREDENTIAL" }
