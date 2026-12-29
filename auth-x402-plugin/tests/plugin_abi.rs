@@ -526,7 +526,7 @@ fn make_caller(slot: u32) -> Caller<'static> {
 }
 
 fn signed_payment_header(amount: &str) -> String {
-    signed_payment_header_with("10000", amount, "0x01020304", PAYER, None)
+    signed_payment_header_with(amount, amount, "0x01020304", PAYER, None)
 }
 
 fn signed_payment_header_full(
@@ -954,6 +954,11 @@ async fn verify_io_authorization_and_upfront_and_refresh_and_outbound() {
         .await
         .expect("outbound");
     assert_eq!(out_ans_big.answer().status, Status::REFUSED);
+    let (_, big_reason) = out_ans_big.answer().fail().expect("fail reason");
+    assert!(
+        big_reason.contains("max_amount_per_request"),
+        "expected max_amount_per_request refusal, got {big_reason:?}"
+    );
 }
 
 #[tokio::test]
@@ -1052,11 +1057,27 @@ async fn verify_io_method_head_unmatched_and_header_validation() {
 
 #[tokio::test]
 async fn outbound_enforces_session_spend_and_signed_authorization_value() {
-    let proxy = open_proxy(valid_config_with_outbound(None, "20000", Some("25000")), 13);
+    let cfg = json::to_vec(&json::json!({
+        "scheme": "x402",
+        "facilitator_url": "http://127.0.0.1:4021",
+        "facilitator_api_prefix": "/v2/x402",
+        "replay_ttl_s": 300,
+        "routes": [],
+        "outbound": {
+            "max_amount_per_request": "20000",
+            "max_session_spend": "25000",
+            "allowed_networks": [BASE_SEPOLIA],
+            "allowed_assets": [BASE_SEPOLIA_USDC],
+            "allowed_schemes": ["exact", "upto"]
+        }
+    }))
+    .expect("cfg");
+    let proxy = open_proxy(cfg, 13);
     let needs = FakeNeeds::new(FetchScenario::VerifyOk);
 
-    // 1. First request of 15000 <= 25000 succeeds.
-    let sig_15k = signed_payment_header_with("15000", "15000", "0xout01", PAYER, None);
+    // 1. upto with accepted.amount=10000 and signed authorization.value=15000 debits 15000.
+    let sig_15k =
+        signed_payment_header_full("upto", "10000", "15000", "0xout01", PAYER, None, None);
     let hdr_15k = [Pair {
         name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
         value: busbar_plugin_sdk::types::Bytes::new(sig_15k.as_bytes()),
@@ -1095,9 +1116,15 @@ async fn outbound_enforces_session_spend_and_signed_authorization_value() {
     let mut drv2 = Driver::new(&needs, make_caller(13));
     let ans2 = proxy.outbound(&mut drv2, buf2).await.expect("outbound");
     assert_eq!(ans2.answer().status, Status::REFUSED);
+    let (_, reason2) = ans2.answer().fail().expect("fail reason");
+    assert!(
+        reason2.contains("max_session_spend"),
+        "expected max_session_spend refusal, got {reason2:?}"
+    );
 
-    // 3. accepted.amount = 10000, but signed authorization.value = 50000 > 20000 -> REFUSED.
-    let sig_inflated = signed_payment_header_with("10000", "50000", "0xout03", PAYER, None);
+    // 3. upto with accepted.amount=10000 and signed authorization.value=50000 > 20000 -> REFUSED.
+    let sig_inflated =
+        signed_payment_header_full("upto", "10000", "50000", "0xout03", PAYER, None, None);
     let hdr_inflated = [Pair {
         name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
         value: busbar_plugin_sdk::types::Bytes::new(sig_inflated.as_bytes()),
@@ -1111,6 +1138,27 @@ async fn outbound_enforces_session_spend_and_signed_authorization_value() {
     let mut drv3 = Driver::new(&needs, make_caller(13));
     let ans3 = proxy.outbound(&mut drv3, buf3).await.expect("outbound");
     assert_eq!(ans3.answer().status, Status::REFUSED);
+    let (_, reason3) = ans3.answer().fail().expect("fail reason");
+    assert!(
+        reason3.contains("max_amount_per_request"),
+        "expected max_amount_per_request refusal, got {reason3:?}"
+    );
+
+    // 4. Refused requests did not debit the budget: remaining 10000 (15000 + 10000 == 25000) succeeds.
+    let sig_10k = signed_payment_header_with("10000", "10000", "0xout04", PAYER, None);
+    let hdr_10k = [Pair {
+        name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+        value: busbar_plugin_sdk::types::Bytes::new(sig_10k.as_bytes()),
+    }];
+    let out_in_4 = acodec::UpstreamIn {
+        headers: acodec::Head::Pairs(&hdr_10k),
+        ..out_in
+    };
+    let mut buf4 = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_outbound(&mut buf4, &out_in_4).expect("encode");
+    let mut drv4 = Driver::new(&needs, make_caller(13));
+    let ans4 = proxy.outbound(&mut drv4, buf4).await.expect("outbound");
+    assert_eq!(ans4.answer().status, Status::OK);
 }
 
 #[tokio::test]
@@ -1999,4 +2047,16 @@ async fn r3_f02_f04_f07_open_and_verify_io_regressions() {
         ))
     );
     assert_eq!(needs.fetches.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn r3_cov_open_refuses_inbound_escrow() {
+    let admitted = Admitted::linked(&PLUGIN).expect("admit");
+    let escrow_cfg = valid_config_json(Some("escrow"));
+    let mut buf = vec![0u8; OUT_MAX];
+    let res = guard_fixed(30, 1, &mut buf, |lease| {
+        admitted.open::<auth::Marker>(&TEST_HOST, escrow_cfg, 0, lease)
+    })
+    .expect("guard");
+    assert!(matches!(res, OpenAnswer::Done(Status::REFUSED, None)));
 }

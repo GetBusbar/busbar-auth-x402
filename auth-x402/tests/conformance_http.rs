@@ -1056,11 +1056,17 @@ async fn round1_regression_replay_idempotency_routes_urls_non2xx_and_permit2() {
     );
     let mut p2_map = json::Map::new();
     p2_map.insert(
+        "signature".to_owned(),
+        Value::String("0xdeadbeef".to_owned()),
+    );
+    p2_map.insert(
         "authorization".to_owned(),
         json::json!({
             "from": PAYER_A,
             "to": PAY_TO,
             "value": "10000",
+            "validAfter": "1700000000",
+            "validBefore": "1900000000",
             "nonce": "0xdecoy"
         }),
     );
@@ -1073,7 +1079,9 @@ async fn round1_regression_replay_idempotency_routes_urls_non2xx_and_permit2() {
                 "token": BASE_SEPOLIA_USDC,
                 "amount": "10000"
             },
-            "spender": PAY_TO
+            "spender": PAY_TO,
+            "deadline": "1900000000",
+            "witness": { "to": PAY_TO }
         }),
     );
     let p2_payload = PaymentPayload {
@@ -1096,6 +1104,12 @@ async fn round1_regression_replay_idempotency_routes_urls_non2xx_and_permit2() {
         )
         .await;
     assert_eq!(p2_resp.status, 400);
+    assert!(
+        String::from_utf8_lossy(&p2_resp.body)
+            .contains("must not include both authorization and permit2Authorization"),
+        "400 body must report dual-auth conflict, got {}",
+        String::from_utf8_lossy(&p2_resp.body)
+    );
     assert_eq!(verify_p2.load(Ordering::SeqCst), 0);
 
     // 6. settle.network mismatch is rejected with 402 and emits no bogus PAYMENT-RESPONSE.
@@ -3443,5 +3457,376 @@ fn r3_f16_direct_serde_deserialize_settings_enforces_strict_validation() {
     assert!(
         json::parse::<Settings>(&json::to_vec(&v1_network).expect("json")).is_err(),
         "direct serde deserialize of Settings must run Settings::validate()"
+    );
+}
+
+#[tokio::test]
+async fn r3_cov_eip3009_hex_nonce_and_payer_case_canonicalization() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let scheme = X402V2Scheme::new();
+    let n1 = scheme
+        .parse_credential(&signed_header(
+            PAYER_A,
+            "0x0001",
+            "0xdeadbeef",
+            "10000",
+            None,
+            None,
+        ))
+        .expect("0x0001");
+    let n2 = scheme
+        .parse_credential(&signed_header(
+            PAYER_A,
+            "0x1",
+            "0xdeadbeef",
+            "10000",
+            None,
+            None,
+        ))
+        .expect("0x1");
+    let n3 = scheme
+        .parse_credential(&signed_header(
+            PAYER_A,
+            "0X0001",
+            "0xdeadbeef",
+            "10000",
+            None,
+            None,
+        ))
+        .expect("0X0001");
+    assert_eq!(n1.replay_material, n2.replay_material);
+    assert_eq!(n2.replay_material, n3.replay_material);
+
+    let z1 = scheme
+        .parse_credential(&signed_header(
+            PAYER_A,
+            "0x00",
+            "0xdeadbeef",
+            "10000",
+            None,
+            None,
+        ))
+        .expect("0x00");
+    let z2 = scheme
+        .parse_credential(&signed_header(
+            PAYER_A,
+            "0x0",
+            "0xdeadbeef",
+            "10000",
+            None,
+            None,
+        ))
+        .expect("0x0");
+    assert_eq!(z1.replay_material, z2.replay_material);
+
+    let too_long_hex = format!("0x{}", "a".repeat(65));
+    assert!(
+        scheme
+            .parse_credential(&signed_header(
+                PAYER_A,
+                &too_long_hex,
+                "0xdeadbeef",
+                "10000",
+                None,
+                None
+            ))
+            .is_err(),
+        "EIP-3009 hex nonce > 64 digits must be rejected"
+    );
+
+    let srv = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        MockFacilitator::new(FaultMode::Normal),
+        MemoryReplayStore::new(),
+    );
+    let upper_payer = format!("0x{}", PAYER_A[2..].to_ascii_uppercase());
+    let lower_payer = PAYER_A.to_ascii_lowercase();
+    let first = srv
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(
+                    HEADER_PAYMENT_SIGNATURE.to_owned(),
+                    signed_header(&upper_payer, "0x00Ab", "0xsig", "10000", None, None),
+                )],
+            },
+            |_| async {
+                HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"ok".to_vec(),
+                }
+            },
+        )
+        .await;
+    assert_eq!(first.status, 200);
+
+    let replay = srv
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(
+                    HEADER_PAYMENT_SIGNATURE.to_owned(),
+                    signed_header(&lower_payer, "0Xab", "0xsig", "10000", None, None),
+                )],
+            },
+            |_| async {
+                unreachable!("mixed-case payer and canonicalized hex nonce replay must be blocked")
+            },
+        )
+        .await;
+    assert_eq!(replay.status, 402);
+}
+
+#[test]
+fn r3_cov_memory_replay_store_limits_ttl_expiry_and_overwrite_bounds() {
+    use busbar_auth_x402::resource::{
+        DEFAULT_MAX_REPLAY_ENTRIES, DEFAULT_REPLAY_TTL_S, ReplayClaimError, ReplayStore,
+    };
+
+    assert_eq!(DEFAULT_REPLAY_TTL_S, 300);
+    assert_eq!(DEFAULT_MAX_REPLAY_ENTRIES, 100_000);
+
+    let receipt = SettleResponse {
+        success: true,
+        error_reason: None,
+        error_message: None,
+        payer: Some(PAYER_A.to_owned()),
+        transaction: TX_HASH.to_owned(),
+        network: BASE_SEPOLIA.to_owned(),
+        amount: Some("10000".to_owned()),
+        extensions: None,
+    };
+
+    let zero_ttl = MemoryReplayStore::with_limits(0, 2);
+    assert!(zero_ttl.claim_pair_checked("exp1", None).is_ok());
+    zero_ttl.commit("exp1", receipt.clone());
+    assert!(
+        zero_ttl.claim_pair_checked("exp1", None).is_ok(),
+        "ttl_s=0 entries must expire immediately on subsequent claim"
+    );
+
+    let bounded = MemoryReplayStore::with_limits(60, 2);
+    assert!(bounded.claim_pair_checked("k1", None).is_ok());
+    assert!(matches!(
+        bounded.claim_pair_checked("k1", None),
+        Err(ReplayClaimError::Conflict(_))
+    ));
+    for _ in 0..10 {
+        bounded.mark_pending("k1");
+    }
+    bounded.commit("k1", receipt.clone());
+    assert_eq!(bounded.get_committed("k1"), Some(receipt.clone()));
+    for _ in 0..5 {
+        bounded.commit("k1", receipt.clone());
+    }
+
+    assert!(
+        matches!(
+            bounded.claim_pair_checked("k2", Some("k3")),
+            Err(ReplayClaimError::Unavailable(_))
+        ),
+        "pair claim exceeding remaining capacity must return Unavailable without partial claim"
+    );
+    assert!(
+        matches!(
+            bounded.claim_pair_checked("k2", Some("k1")),
+            Err(ReplayClaimError::Conflict(_))
+        ),
+        "pair claim conflicting on secondary must return Conflict and leave primary free"
+    );
+    assert!(
+        bounded.claim_pair_checked("k2", None).is_ok(),
+        "primary key from failed pair claim must remain available"
+    );
+    bounded.commit("k2", receipt.clone());
+    assert!(matches!(
+        bounded.claim_pair_checked("k3", None),
+        Err(ReplayClaimError::Unavailable(_))
+    ));
+
+    // Direct commit of a new key on a full store must not evict existing committed keys.
+    bounded.commit("k3", receipt);
+    assert!(bounded.get_committed("k1").is_some());
+    assert!(bounded.get_committed("k2").is_some());
+    assert!(bounded.get_committed("k3").is_none());
+}
+
+#[test]
+fn r3_cov_evm_asset_transfer_method_cross_conflicts() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let scheme = X402V2Scheme::new();
+    let make_offer = |method: Option<&str>| {
+        let mut extra = json::Map::new();
+        extra.insert("name".to_owned(), Value::String("USDC".to_owned()));
+        extra.insert("version".to_owned(), Value::String("2".to_owned()));
+        if let Some(m) = method {
+            extra.insert(
+                "assetTransferMethod".to_owned(),
+                Value::String(m.to_owned()),
+            );
+        }
+        PaymentRequirements {
+            extra: Some(extra),
+            ..evm_offer("10000", None)
+        }
+    };
+
+    let mut auth_payload = json::Map::new();
+    auth_payload.insert(
+        "signature".to_owned(),
+        Value::String("0xdeadbeef".to_owned()),
+    );
+    auth_payload.insert(
+        "authorization".to_owned(),
+        json::json!({
+            "from": PAYER_A,
+            "to": PAY_TO,
+            "value": "10000",
+            "validAfter": "1700000000",
+            "validBefore": "1900000000",
+            "nonce": "0xatm1"
+        }),
+    );
+    let auth_on_permit2 = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: make_offer(Some("permit2")),
+        payload: auth_payload,
+        extensions: None,
+    })
+    .expect("encode");
+    assert!(scheme.parse_credential(&auth_on_permit2).is_err());
+
+    let mut p2_payload = json::Map::new();
+    p2_payload.insert(
+        "signature".to_owned(),
+        Value::String("0xdeadbeef".to_owned()),
+    );
+    p2_payload.insert(
+        "permit2Authorization".to_owned(),
+        json::json!({
+            "from": PAYER_A,
+            "nonce": "9",
+            "permitted": { "token": BASE_SEPOLIA_USDC, "amount": "10000" },
+            "spender": PAY_TO,
+            "deadline": "1900000000",
+            "witness": { "to": PAY_TO }
+        }),
+    );
+    for bad_method in [None, Some("eip3009")] {
+        let hdr = wire::encode_base64_json(&PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: None,
+            accepted: make_offer(bad_method),
+            payload: p2_payload.clone(),
+            extensions: None,
+        })
+        .expect("encode");
+        assert!(
+            scheme.parse_credential(&hdr).is_err(),
+            "permit2Authorization with assetTransferMethod={bad_method:?} must fail"
+        );
+    }
+    let ok_p2 = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: make_offer(Some("permit2")),
+        payload: p2_payload,
+        extensions: None,
+    })
+    .expect("encode");
+    assert!(scheme.parse_credential(&ok_p2).is_ok());
+}
+
+#[test]
+fn r3_cov_payment_identifier_malformed_and_conflicting_variants() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let scheme = X402V2Scheme::new();
+    let with_ext = |ext_val: Value| {
+        let mut payload_map = json::Map::new();
+        payload_map.insert(
+            "signature".to_owned(),
+            Value::String("0xdeadbeef".to_owned()),
+        );
+        payload_map.insert(
+            "authorization".to_owned(),
+            json::json!({
+                "from": PAYER_A,
+                "to": PAY_TO,
+                "value": "10000",
+                "validAfter": "1700000000",
+                "validBefore": "1900000000",
+                "nonce": "0xpid1"
+            }),
+        );
+        let mut extensions = json::Map::new();
+        extensions.insert("payment-identifier".to_owned(), ext_val);
+        wire::encode_base64_json(&PaymentPayload {
+            x402_version: X402_VERSION,
+            resource: None,
+            accepted: evm_offer("10000", None),
+            payload: payload_map,
+            extensions: Some(extensions),
+        })
+        .expect("encode")
+    };
+
+    for bad_ext in [
+        Value::String("not-an-object".to_owned()),
+        json::json!({ "info": 123 }),
+        json::json!({}),
+        json::json!({ "id": 42 }),
+        json::json!({ "info": { "id": "id-a" }, "id": "id-b" }),
+        json::json!({ "id": "" }),
+        json::json!({ "id": "has space" }),
+        json::json!({ "id": "has\nnewline" }),
+        json::json!({ "id": "a".repeat(257) }),
+    ] {
+        assert!(
+            scheme.parse_credential(&with_ext(bad_ext.clone())).is_err(),
+            "malformed payment-identifier {bad_ext:?} must be rejected"
+        );
+    }
+
+    let matching = scheme
+        .parse_credential(&with_ext(
+            json::json!({ "info": { "id": "same-id" }, "id": "same-id" }),
+        ))
+        .expect("matching info.id and top-level id must pass");
+    assert_eq!(matching.idempotency_id.as_deref(), Some("same-id"));
+}
+
+#[test]
+fn r3_cov_inbound_escrow_rejected_at_settings() {
+    let settings = Settings {
+        routes: vec![RoutePolicy {
+            path_prefix: "/escrow".to_owned(),
+            methods: vec!["GET".to_owned()],
+            resource: ResourceInfo {
+                url: "http://127.0.0.1:4020/escrow".to_owned(),
+                description: None,
+                mime_type: None,
+                service_name: None,
+                tags: None,
+                icon_url: None,
+            },
+            accepts: vec![evm_offer("10000", Some("escrow"))],
+        }],
+        ..settings_with_routes(vec![])
+    };
+    assert!(
+        settings.validate().is_err(),
+        "inbound escrow route must be rejected by Settings::validate"
     );
 }
