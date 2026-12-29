@@ -4830,3 +4830,85 @@ fn r4_test9_solana_v0_and_malformed_header_and_compact_u16_vectors() {
         );
     }
 }
+
+#[test]
+fn r5_red_mark_pending_overwrites_expired_committed_entry() {
+    use busbar_auth_x402::resource::ReplayStore;
+
+    let store = MemoryReplayStore::with_limits(1, 100);
+    assert!(store.claim("k-exp"));
+    store.commit(
+        "k-exp",
+        SettleResponse {
+            success: true,
+            error_reason: None,
+            error_message: None,
+            payer: Some(PAYER_A.to_owned()),
+            transaction: TX_HASH.to_owned(),
+            network: BASE_SEPOLIA.to_owned(),
+            amount: Some("10000".to_owned()),
+            extensions: None,
+        },
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    store.mark_pending("k-exp");
+    assert!(
+        !store.claim("k-exp"),
+        "mark_pending on an expired Committed entry must overwrite it with a fresh Pending window"
+    );
+}
+
+#[test]
+fn r5_red_outbound_policy_rejects_malformed_max_amount_per_request() {
+    let policy = OutboundSettings {
+        max_amount_per_request: Some("not-a-number".to_owned()),
+        max_session_spend: None,
+        allowed_networks: vec![BASE_SEPOLIA.to_owned()],
+        allowed_assets: vec![BASE_SEPOLIA_USDC.to_owned()],
+        allowed_schemes: vec!["exact".to_owned()],
+    };
+    let challenge = PaymentRequired {
+        x402_version: 2,
+        error: None,
+        resource: ResourceInfo {
+            url: "https://paid.example/tool".to_owned(),
+            description: None,
+            mime_type: None,
+            service_name: None,
+            tags: None,
+            icon_url: None,
+        },
+        accepts: vec![evm_offer("10000", None)],
+        extensions: None,
+    };
+    assert!(
+        matches!(
+            evaluate_outbound_challenge(&policy, &challenge, 0),
+            OutboundDecision::Deny(_)
+        ),
+        "malformed outbound max_amount_per_request must fail closed"
+    );
+}
+
+#[test]
+fn r5_red_canonicalize_non_ascii_eip3009_nonce_preserves_utf8() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let scheme = X402V2Scheme::new();
+    let cred = scheme
+        .parse_credential(&signed_header(
+            PAYER_A,
+            "0xAé",
+            "0xdeadbeef",
+            "10000",
+            None,
+            None,
+        ))
+        .expect("valid non-hex UTF-8 nonce");
+    assert!(
+        cred.replay_material.ends_with(":0xaé"),
+        "non-ASCII UTF-8 nonce must preserve UTF-8 rather than mojibake: {}",
+        cred.replay_material
+    );
+}
