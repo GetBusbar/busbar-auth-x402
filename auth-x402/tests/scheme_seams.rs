@@ -153,7 +153,12 @@ impl PaymentScheme for MockMppScheme {
 struct OkFacilitator;
 
 impl FacilitatorClient for OkFacilitator {
-    async fn verify(&self, _req: FacilitatorRequest) -> Result<VerifyResponse, FacilitatorError> {
+    async fn verify(&self, req: FacilitatorRequest) -> Result<VerifyResponse, FacilitatorError> {
+        if req.payment_payload.payload.is_empty() {
+            return Err(FacilitatorError::Protocol(
+                "facilitator received empty payment payload",
+            ));
+        }
         Ok(VerifyResponse {
             is_valid: true,
             invalid_reason: None,
@@ -496,4 +501,114 @@ fn r6_red_default_build_facilitator_request_rejects_spoofed_payment_payload_enve
         fac_req.payment_payload.accepted, matched.requirement,
         "default build_facilitator_request must not forward unvalidated spoofed accepted/version"
     );
+}
+
+#[test]
+fn r6_cov_default_build_facilitator_request_checks_version_and_accepted_independently() {
+    let settings = sample_settings();
+    let route = &settings.routes[0];
+    let matched = MatchedRequirement {
+        requirement: route.accepts[0].clone(),
+        flow: PaymentFlow::Authorization,
+    };
+    let mut spoofed_req = route.accepts[0].clone();
+    spoofed_req.amount = "1".to_owned();
+    let base_cred = ParsedCredential {
+        adapter: "mpp",
+        payment_scheme: "exact".to_owned(),
+        network: route.accepts[0].network.clone(),
+        asset: route.accepts[0].asset.clone(),
+        pay_to: route.accepts[0].pay_to.clone(),
+        amount: route.accepts[0].amount.clone(),
+        payer_hint: None,
+        resource_url: None,
+        replay_material: "mpp:spoof-conjunct".to_owned(),
+        idempotency_id: None,
+        raw_json: Vec::new(),
+    };
+
+    for raw_case in [
+        json::to_vec(&json::json!({
+            "x402Version": 99,
+            "accepted": route.accepts[0],
+            "payload": { "token": "bad-ver" }
+        }))
+        .expect("serialize bad version"),
+        json::to_vec(&json::json!({
+            "x402Version": 2,
+            "accepted": spoofed_req,
+            "payload": { "token": "bad-accepted" }
+        }))
+        .expect("serialize bad accepted"),
+    ] {
+        let case_cred = ParsedCredential {
+            raw_json: raw_case,
+            ..base_cred.clone()
+        };
+        let req = NativeMppScheme
+            .build_facilitator_request(&case_cred, &matched)
+            .expect("build facilitator request");
+        assert_eq!(req.payment_payload.x402_version, 2);
+        assert_eq!(req.payment_payload.accepted, matched.requirement);
+    }
+}
+
+#[tokio::test]
+async fn r6_cov_non_solana_scheme_rejects_anonymous_and_oversized_payer() {
+    struct CustomPayerFac(String);
+
+    impl FacilitatorClient for CustomPayerFac {
+        async fn verify(
+            &self,
+            _req: FacilitatorRequest,
+        ) -> Result<VerifyResponse, FacilitatorError> {
+            Ok(VerifyResponse {
+                is_valid: true,
+                invalid_reason: None,
+                invalid_message: None,
+                payer: Some(self.0.clone()),
+                extensions: None,
+                extra: None,
+            })
+        }
+
+        async fn settle(
+            &self,
+            req: FacilitatorRequest,
+        ) -> Result<SettleResponse, FacilitatorError> {
+            Ok(SettleResponse {
+                success: true,
+                error_reason: None,
+                error_message: None,
+                payer: Some(self.0.clone()),
+                transaction: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_owned(),
+                network: req.payment_requirements.network,
+                amount: Some(req.payment_requirements.amount),
+                extensions: None,
+            })
+        }
+    }
+
+    let cred = codec::base64_encode(br#"{"mpp":"v1","id":"payer-guard","amount":"10000"}"#);
+    for bad_payer in ["anonymous-payer".to_owned(), "p".repeat(129)] {
+        let server = ResourceServer::with_scheme(
+            sample_settings(),
+            Arc::new(NativeMppScheme),
+            CustomPayerFac(bad_payer),
+            MemoryReplayStore::new(),
+        );
+        let resp = server
+            .handle(
+                &HttpRequest {
+                    method: "GET".to_owned(),
+                    path: "/paid".to_owned(),
+                    authority: "api.example".to_owned(),
+                    headers: vec![("Authorization".to_owned(), format!("Payment {cred}"))],
+                },
+                |_| async { unreachable!("invalid payer must be rejected before handler") },
+            )
+            .await;
+        assert_eq!(resp.status, 402);
+    }
 }

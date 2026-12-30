@@ -29,6 +29,7 @@ const BASE_SEPOLIA_USDC: &str = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
 const PAY_TO: &str = "0x209693Bc6afc0C5328bA36FaF03C514EF312287C";
 const PAYER_A: &str = "0x857b06519E91e3A54538791bDbb0E22373e36b66";
 const PAYER_B: &str = "0x9999999999999999999999999999999999999999";
+const SOLANA_PAYER_A: &str = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
 const TX_HASH: &str = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
 
 #[derive(Clone, Copy)]
@@ -66,6 +67,11 @@ impl FacilitatorClient for MockFacilitator {
     async fn verify(&self, req: FacilitatorRequest) -> Result<VerifyResponse, FacilitatorError> {
         self.verify_calls.fetch_add(1, Ordering::SeqCst);
         self.events.lock().expect("lock").push("verify");
+        let default_payer = if req.payment_requirements.network.starts_with("solana:") {
+            SOLANA_PAYER_A
+        } else {
+            PAYER_A
+        };
         let payer = req
             .payment_payload
             .payload
@@ -73,7 +79,7 @@ impl FacilitatorClient for MockFacilitator {
             .and_then(Value::as_object)
             .and_then(|a| a.get("from"))
             .and_then(Value::as_str)
-            .unwrap_or(PAYER_A)
+            .unwrap_or(default_payer)
             .to_owned();
         match self.mode {
             FaultMode::VerifyReject => Ok(VerifyResponse {
@@ -100,6 +106,11 @@ impl FacilitatorClient for MockFacilitator {
     async fn settle(&self, req: FacilitatorRequest) -> Result<SettleResponse, FacilitatorError> {
         self.settle_calls.fetch_add(1, Ordering::SeqCst);
         self.events.lock().expect("lock").push("settle");
+        let default_payer = if req.payment_requirements.network.starts_with("solana:") {
+            SOLANA_PAYER_A
+        } else {
+            PAYER_A
+        };
         let payer = req
             .payment_payload
             .payload
@@ -107,7 +118,7 @@ impl FacilitatorClient for MockFacilitator {
             .and_then(Value::as_object)
             .and_then(|a| a.get("from"))
             .and_then(Value::as_str)
-            .unwrap_or(PAYER_A)
+            .unwrap_or(default_payer)
             .to_owned();
         match self.mode {
             FaultMode::SettleReject => Ok(SettleResponse {
@@ -4551,7 +4562,7 @@ async fn r4_test7_claim_guard_secondary_payment_id_release_pending_and_drop() {
     assert_eq!(to_blocked.status, 402);
     assert_eq!(vc_to_ok.load(Ordering::SeqCst), 0);
 
-    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     let to_after_ttl = srv_to_ok
         .handle(&to_retry, |_| async {
             HttpResponse {
@@ -4661,7 +4672,7 @@ async fn r4_test7_claim_guard_secondary_payment_id_release_pending_and_drop() {
     assert_eq!(drop_blocked.status, 402);
     assert_eq!(vc_drop_ok.load(Ordering::SeqCst), 0);
 
-    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     let drop_after_ttl = srv_drop_ok
         .handle(&drop_retry, |_| async {
             HttpResponse {
@@ -5467,5 +5478,141 @@ fn r6_red_memory_replay_store_caps_total_key_bytes() {
     assert!(
         hit_unavailable,
         "MemoryReplayStore must fail closed with Unavailable when key-byte budget is exceeded"
+    );
+}
+
+#[tokio::test]
+async fn r6_cov_upfront_failures_replay_and_non_head_405() {
+    // 1. Non-HEAD disallowed method (DELETE) returns 405 with Allow header.
+    let srv_m = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        MockFacilitator::new(FaultMode::Normal),
+        MemoryReplayStore::new(),
+    );
+    let del_resp = srv_m
+        .handle(
+            &HttpRequest {
+                method: "DELETE".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![],
+            },
+            |_| async { unreachable!("DELETE must be rejected with 405") },
+        )
+        .await;
+    assert_eq!(del_resp.status, 405);
+    assert_eq!(del_resp.header("allow"), Some("GET, POST"));
+
+    // 2. Upfront flow aborts before handler on settlement failure (SettleReject / SettlePending).
+    for mode in [FaultMode::SettleReject, FaultMode::SettlePending] {
+        let srv_u = ResourceServer::new_x402(
+            settings_with_routes(default_routes()),
+            MockFacilitator::new(mode),
+            MemoryReplayStore::new(),
+        );
+        let sig = signed_header_with_flow(
+            PAYER_A,
+            "0xupf1",
+            "0xsigupf1",
+            "10000",
+            Some("upfront"),
+            None,
+            None,
+        );
+        let resp = srv_u
+            .handle(
+                &HttpRequest {
+                    method: "GET".to_owned(),
+                    path: "/upfront".to_owned(),
+                    authority: "127.0.0.1:4020".to_owned(),
+                    headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig)],
+                },
+                |_| async { unreachable!("failed upfront settle must not execute handler") },
+            )
+            .await;
+        assert_eq!(resp.status, 402);
+        assert!(resp.header(HEADER_PAYMENT_RESPONSE).is_some());
+    }
+
+    // 3. Upfront flow blocks replay of a settled 200 OK credential.
+    let srv_rep = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        MockFacilitator::new(FaultMode::Normal),
+        MemoryReplayStore::new(),
+    );
+    let sig_ok = signed_header_with_flow(
+        PAYER_A,
+        "0xupf2",
+        "0xsigupf2",
+        "10000",
+        Some("upfront"),
+        None,
+        None,
+    );
+    let req_ok = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/upfront".to_owned(),
+        authority: "127.0.0.1:4020".to_owned(),
+        headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig_ok)],
+    };
+    let first = srv_rep
+        .handle(&req_ok, |_| async {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"upfront-ok".to_vec(),
+            }
+        })
+        .await;
+    assert_eq!(first.status, 200);
+    assert!(first.header(HEADER_PAYMENT_RESPONSE).is_some());
+
+    let replay = srv_rep
+        .handle(&req_ok, |_| async {
+            unreachable!("replayed upfront payment must not run handler")
+        })
+        .await;
+    assert_eq!(replay.status, 402);
+}
+
+#[test]
+fn r6_cov_receipt_budget_purge_scans_past_64_receiptless_expired_entries() {
+    use busbar_auth_x402::resource::ReplayStore;
+
+    let store = MemoryReplayStore::with_limits(2, 5_000);
+    // Reserve the InFlight key up front so claim() never pre-evicts expired entries later.
+    assert!(store.claim("after-80-pending"));
+    // Insert 80 receiptless Pending entries (> PURGE_BUDGET = 64) at the head of expiry.
+    for i in 0..80usize {
+        let key = format!("pending-head:{i}");
+        assert!(store.claim(&key));
+        store.mark_pending(&key);
+    }
+    let resp = SettleResponse {
+        success: true,
+        error_reason: None,
+        error_message: Some("r".repeat(7_800)),
+        payer: Some(PAYER_A.to_owned()),
+        transaction: TX_HASH.to_owned(),
+        network: BASE_SEPOLIA.to_owned(),
+        amount: Some("10000".to_owned()),
+        extensions: None,
+    };
+    let mut filled = 0usize;
+    for i in 0..3_000usize {
+        let key = format!("rcpt:{i}");
+        assert!(store.claim(&key));
+        store.commit(&key, resp.clone());
+        if store.get_committed(&key).is_none() {
+            break;
+        }
+        filled += 1;
+    }
+    assert!(filled > 0 && filled < 3_000);
+    std::thread::sleep(std::time::Duration::from_millis(2_200));
+    store.commit("after-80-pending", resp);
+    assert!(
+        store.get_committed("after-80-pending").is_some(),
+        "receipt-budget purge must scan past >64 expired receiptless entries to reclaim receipt room"
     );
 }
