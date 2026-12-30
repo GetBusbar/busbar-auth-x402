@@ -43,6 +43,7 @@ def read_ready_ports(
         raise RuntimeError("resource server stdout pipe unavailable")
     fd = stdout.fileno()
     buf = bytearray()
+    max_buf_bytes = 65_536
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if proc.poll() is not None and not buf:
@@ -54,14 +55,21 @@ def read_ready_ports(
         if readable:
             chunk = os.read(fd, 4096)
             if not chunk:
-                if proc.poll() is not None:
+                rc = proc.poll()
+                if rc is None:
+                    try:
+                        rc = proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        rc = None
+                if rc is not None:
                     raise RuntimeError(
-                        f"resource server exited early with rc={proc.returncode} "
-                        "before reporting ports"
+                        f"resource server exited early with rc={rc} before reporting ports"
                     )
                 break
+            if len(buf) + len(chunk) > max_buf_bytes:
+                raise RuntimeError("resource server ready output exceeded 64 KiB without newline")
             buf.extend(chunk)
-            if b"\n" in buf:
+            if b"\n" in chunk:
                 line = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
                 data = json.loads(line)
                 if not isinstance(data, dict):
@@ -94,13 +102,16 @@ def stage_instrument() -> pathlib.Path:
     if inputs_path:
         manifest_file = pathlib.Path(inputs_path)
         manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise RuntimeError(f"BUSBAR_CONFORMANCE_INPUTS={inputs_path} is not a JSON object")
         if manifest.get("schema") != INPUTS_SCHEMA:
             raise RuntimeError(
                 f"BUSBAR_CONFORMANCE_INPUTS={inputs_path} has schema {manifest.get('schema')!r}, "
                 f"expected {INPUTS_SCHEMA!r}"
             )
-        bundle = (manifest.get("bundles") or {}).get("x402") or {}
-        bundle_path = bundle.get("path")
+        bundles = manifest.get("bundles")
+        bundle = bundles.get("x402") if isinstance(bundles, dict) else None
+        bundle_path = bundle.get("path") if isinstance(bundle, dict) else None
         if not isinstance(bundle_path, str) or not bundle_path:
             raise RuntimeError(f"BUSBAR_CONFORMANCE_INPUTS={inputs_path} missing bundles.x402.path")
         bundle_dir = pathlib.Path(bundle_path)
@@ -365,10 +376,11 @@ def run_conformance(out_dir: pathlib.Path, repo_root: pathlib.Path) -> int:
 
     # Leg 2: Negative control (intentionally broken server MUST grade red).
     neg_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BrokenResourceHandler)
-    neg_port = int(neg_srv.server_address[1])
-    neg_thread = threading.Thread(target=neg_srv.serve_forever, daemon=True)
-    neg_thread.start()
+    neg_thread: threading.Thread | None = None
     try:
+        neg_port = int(neg_srv.server_address[1])
+        neg_thread = threading.Thread(target=neg_srv.serve_forever, daemon=True)
+        neg_thread.start()
         neg = run_x402conf(
             src,
             [
@@ -380,8 +392,12 @@ def run_conformance(out_dir: pathlib.Path, repo_root: pathlib.Path) -> int:
             ],
         )
     finally:
-        neg_srv.shutdown()
-        neg_srv.server_close()
+        try:
+            if neg_thread is not None and neg_thread.is_alive():
+                neg_srv.shutdown()
+                neg_thread.join(timeout=5.0)
+        finally:
+            neg_srv.server_close()
 
     save_upstream(upstream_dir, "negative-control", neg)
     neg_ok = neg.returncode == 1
@@ -480,23 +496,40 @@ def run_conformance(out_dir: pathlib.Path, repo_root: pathlib.Path) -> int:
         )
         save_upstream(upstream_dir, "live", fac_check)
     finally:
-        if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+        try:
+            if proc is not None:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
                     pass
-                proc.wait(timeout=5)
-            if proc.stdout is not None:
-                proc.stdout.close()
-        if stderr_log is not None:
-            stderr_log.close()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                else:
+                    # Ensure any child spawned by `cargo run` in the same process group is gone.
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+        finally:
+            if proc is not None and proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if stderr_log is not None:
+                try:
+                    stderr_log.close()
+                except OSError:
+                    pass
 
     try:
         res_doc = parse_json_stdout(res_check, "x402conf resource")
@@ -595,13 +628,18 @@ def main() -> int:
             str(repo_root / "target" / "conformance" / "x402-conformance"),
         )
     )
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for stale in (out_dir / "verdict.json", out_dir / "report.json"):
-        stale.unlink(missing_ok=True)
     try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for stale in (out_dir / "verdict.json", out_dir / "report.json"):
+            stale.unlink(missing_ok=True)
         return run_conformance(out_dir, repo_root)
     except Exception as exc:
-        write_verdict(out_dir, "fail", True, f"conformance runner failed: {exc}")
+        try:
+            write_verdict(out_dir, "fail", True, f"conformance runner failed: {exc}")
+        except OSError as write_exc:
+            sys.stderr.write(
+                f"conformance runner failed ({exc}); unable to write verdict: {write_exc}\n"
+            )
         return 1
 
 

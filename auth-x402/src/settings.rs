@@ -72,7 +72,7 @@ pub struct RoutePolicy {
 }
 
 /// Browser CORS policy for paid x402 routes per x402 v2 HTTP transport specification.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CorsSettings {
     /// Exact allowed browser origins (never `*` or `null`).
@@ -81,6 +81,15 @@ pub struct CorsSettings {
     /// Preflight cache duration in seconds (`Access-Control-Max-Age`).
     #[serde(default = "default_cors_max_age")]
     pub max_age_s: u64,
+}
+
+impl Default for CorsSettings {
+    fn default() -> Self {
+        Self {
+            allowed_origins: Vec::new(),
+            max_age_s: default_cors_max_age(),
+        }
+    }
 }
 
 /// Outbound spend governance policy for upstream HTTP 402 challenges.
@@ -257,6 +266,7 @@ pub(crate) fn is_already_canonical_path(s: &str) -> bool {
     }
     s.starts_with('/')
         && !s.ends_with('/')
+        && !s.contains('\\')
         && !s.contains('%')
         && !s.contains('?')
         && !s.contains('#')
@@ -444,6 +454,7 @@ fn validate_route(route: &RoutePolicy, replay_ttl_s: u64) -> Result<(), &'static
     }
     if route.path_prefix.contains('?')
         || route.path_prefix.contains('#')
+        || route.path_prefix.contains('\\')
         || route.path_prefix.contains("..")
         || route
             .path_prefix
