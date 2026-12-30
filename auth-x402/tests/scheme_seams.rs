@@ -457,3 +457,43 @@ async fn mpp_adapter_with_native_non_x402_raw_json_succeeds() {
             .contains("success=true")
     );
 }
+
+#[test]
+fn r6_red_default_build_facilitator_request_rejects_spoofed_payment_payload_envelope() {
+    let settings = sample_settings();
+    let route = &settings.routes[0];
+    let matched = MatchedRequirement {
+        requirement: route.accepts[0].clone(),
+        flow: PaymentFlow::Authorization,
+    };
+    let mut spoofed_req = route.accepts[0].clone();
+    spoofed_req.amount = "1".to_owned();
+    let raw_spoof = json::to_vec(&json::json!({
+        "x402Version": 99,
+        "accepted": spoofed_req,
+        "payload": { "token": "attacker" }
+    }))
+    .expect("serialize spoof");
+    let cred = ParsedCredential {
+        adapter: "mpp",
+        payment_scheme: "exact".to_owned(),
+        network: route.accepts[0].network.clone(),
+        asset: route.accepts[0].asset.clone(),
+        pay_to: route.accepts[0].pay_to.clone(),
+        amount: route.accepts[0].amount.clone(),
+        payer_hint: None,
+        resource_url: None,
+        replay_material: "mpp:spoof".to_owned(),
+        idempotency_id: None,
+        raw_json: raw_spoof,
+    };
+
+    let fac_req = NativeMppScheme
+        .build_facilitator_request(&cred, &matched)
+        .expect("build facilitator request");
+    assert_eq!(fac_req.payment_payload.x402_version, 2);
+    assert_eq!(
+        fac_req.payment_payload.accepted, matched.requirement,
+        "default build_facilitator_request must not forward unvalidated spoofed accepted/version"
+    );
+}

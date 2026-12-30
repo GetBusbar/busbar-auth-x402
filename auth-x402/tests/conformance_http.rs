@@ -4912,3 +4912,560 @@ fn r5_red_canonicalize_non_ascii_eip3009_nonce_preserves_utf8() {
         cred.replay_material
     );
 }
+
+#[test]
+fn r6_red_cors_default_and_omitted_json_use_schema_max_age_600() {
+    assert_eq!(CorsSettings::default().max_age_s, 600);
+    let parsed = Settings::parse(br#"{"facilitator_url":"https://fac.example"}"#).expect("parse");
+    assert_eq!(parsed.cors.max_age_s, 600);
+}
+
+#[test]
+fn r6_red_build_receipt_bounds_payment_response_size() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let mut ext = json::Map::new();
+    ext.insert("blob".to_owned(), Value::String("A".repeat(12_000)));
+    let settle = SettleResponse {
+        success: true,
+        error_reason: None,
+        error_message: None,
+        payer: Some(PAYER_A.to_owned()),
+        transaction: TX_HASH.to_owned(),
+        network: BASE_SEPOLIA.to_owned(),
+        amount: Some("10000".to_owned()),
+        extensions: Some(ext),
+    };
+    let scheme = X402V2Scheme::new();
+    assert!(
+        scheme.build_receipt(&settle).is_err(),
+        "oversized SettleResponse must not produce an unbounded PAYMENT-RESPONSE header"
+    );
+}
+
+#[tokio::test]
+async fn r6_red_facilitator_reasons_sanitized_and_empty_falls_back() {
+    struct CustomReasonFac {
+        verify_reason: Option<String>,
+        settle_reason: Option<String>,
+        settle_ext_blob: Option<String>,
+    }
+
+    impl FacilitatorClient for CustomReasonFac {
+        async fn verify(
+            &self,
+            _req: FacilitatorRequest,
+        ) -> Result<VerifyResponse, FacilitatorError> {
+            if let Some(ref reason) = self.verify_reason {
+                return Ok(VerifyResponse {
+                    is_valid: false,
+                    invalid_reason: Some(reason.clone()),
+                    invalid_message: None,
+                    payer: None,
+                    extensions: None,
+                    extra: None,
+                });
+            }
+            Ok(VerifyResponse {
+                is_valid: true,
+                invalid_reason: None,
+                invalid_message: None,
+                payer: Some(PAYER_A.to_owned()),
+                extensions: None,
+                extra: None,
+            })
+        }
+
+        async fn settle(
+            &self,
+            req: FacilitatorRequest,
+        ) -> Result<SettleResponse, FacilitatorError> {
+            let extensions = self.settle_ext_blob.as_ref().map(|b| {
+                let mut m = json::Map::new();
+                m.insert("leak".to_owned(), Value::String(b.clone()));
+                m
+            });
+            Ok(SettleResponse {
+                success: false,
+                error_reason: self.settle_reason.clone(),
+                error_message: Some("SECRET_FACILITATOR_DIAGNOSTIC".to_owned()),
+                payer: Some("secret-payer".to_owned()),
+                transaction: String::new(),
+                network: req.payment_requirements.network,
+                amount: None,
+                extensions,
+            })
+        }
+    }
+
+    // 1. Empty verify invalid_reason falls back to default message.
+    let srv_empty_v = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        CustomReasonFac {
+            verify_reason: Some(String::new()),
+            settle_reason: None,
+            settle_ext_blob: None,
+        },
+        MemoryReplayStore::new(),
+    );
+    let sig1 = signed_header(PAYER_A, "0x01", "0xsig1", "10000", None, None);
+    let resp1 = srv_empty_v
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig1)],
+            },
+            |_| async { unreachable!("verify failed") },
+        )
+        .await;
+    assert_eq!(resp1.status, 402);
+    let body1 = String::from_utf8_lossy(&resp1.body);
+    assert!(
+        body1.contains("payment verification failed"),
+        "empty invalidReason must fall back to default message, got {body1}"
+    );
+
+    // 2. Oversized/credential-echoing verify invalid_reason is sanitized and bounded.
+    let leaky = format!("Bearer secret-token-{}", "x".repeat(500));
+    let srv_leaky_v = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        CustomReasonFac {
+            verify_reason: Some(leaky),
+            settle_reason: None,
+            settle_ext_blob: None,
+        },
+        MemoryReplayStore::new(),
+    );
+    let sig2 = signed_header(PAYER_A, "0x02", "0xsig2", "10000", None, None);
+    let resp2 = srv_leaky_v
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig2)],
+            },
+            |_| async { unreachable!("verify failed") },
+        )
+        .await;
+    assert_eq!(resp2.status, 402);
+    let body2 = String::from_utf8_lossy(&resp2.body);
+    assert!(
+        !body2.contains("secret-token"),
+        "untrusted oversized facilitator invalidReason must not be reflected in 402 body: {body2}"
+    );
+
+    // 3. Failed settle with empty error_reason + secret diagnostics/oversized extensions
+    // falls back to default message and emits sanitized bounded PAYMENT-RESPONSE.
+    let srv_fail_s = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        CustomReasonFac {
+            verify_reason: None,
+            settle_reason: Some(String::new()),
+            settle_ext_blob: Some("Z".repeat(12_000)),
+        },
+        MemoryReplayStore::new(),
+    );
+    let sig3 = signed_header(PAYER_A, "0x03", "0xsig3", "10000", None, None);
+    let resp3 = srv_fail_s
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig3)],
+            },
+            |_| async {
+                HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"ok".to_vec(),
+                }
+            },
+        )
+        .await;
+    assert_eq!(resp3.status, 402);
+    let body3 = String::from_utf8_lossy(&resp3.body);
+    assert!(
+        body3.contains("payment settlement failed"),
+        "empty settle errorReason must fall back, got {body3}"
+    );
+    let receipt_hdr = resp3
+        .header(HEADER_PAYMENT_RESPONSE)
+        .expect("sanitized failed PAYMENT-RESPONSE");
+    assert!(
+        receipt_hdr.len() <= wire::MAX_PAYMENT_REQUIRED_HEADER_BYTES,
+        "PAYMENT-RESPONSE must be bounded, got {} bytes",
+        receipt_hdr.len()
+    );
+    let decoded = codec::base64_decode(receipt_hdr.as_bytes()).expect("decode failed receipt");
+    let parsed: SettleResponse = json::parse(&decoded).expect("parse failed receipt");
+    assert!(!parsed.success);
+    assert!(parsed.error_message.is_none());
+    assert!(parsed.extensions.is_none());
+    assert!(parsed.payer.is_none());
+}
+
+#[tokio::test]
+async fn r6_red_unpaid_head_on_post_only_route_returns_405() {
+    let mut routes = default_routes();
+    routes[0].methods = vec!["POST".to_owned()];
+    let server = ResourceServer::new_x402(
+        settings_with_routes(routes),
+        MockFacilitator::new(FaultMode::Normal),
+        MemoryReplayStore::new(),
+    );
+    let resp = server
+        .handle(
+            &HttpRequest {
+                method: "HEAD".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![],
+            },
+            |_| async { unreachable!("unpaid HEAD on POST-only route must not run handler") },
+        )
+        .await;
+    assert_eq!(resp.status, 405);
+    assert!(resp.body.is_empty());
+    assert_eq!(resp.header("allow"), Some("POST"));
+}
+
+#[test]
+fn r6_red_eip3009_replay_key_scopes_per_erc20_asset() {
+    use busbar_auth_x402::scheme::PaymentScheme;
+    use busbar_auth_x402::x402::X402V2Scheme;
+
+    let eurc_asset = "0x1111111111111111111111111111111111111111";
+    let mut payload_map = json::Map::new();
+    payload_map.insert(
+        "signature".to_owned(),
+        Value::String("0xdeadbeef".to_owned()),
+    );
+    payload_map.insert(
+        "authorization".to_owned(),
+        json::json!({
+            "from": PAYER_A,
+            "to": PAY_TO,
+            "value": "10000",
+            "validAfter": "1700000000",
+            "validBefore": "1900000000",
+            "nonce": "0x01",
+        }),
+    );
+    let usdc_hdr = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: evm_offer("10000", None),
+        payload: payload_map.clone(),
+        extensions: None,
+    })
+    .expect("encode usdc");
+    let mut eurc_offer = evm_offer("10000", None);
+    eurc_offer.asset = eurc_asset.to_owned();
+    let eurc_hdr = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: eurc_offer,
+        payload: payload_map,
+        extensions: None,
+    })
+    .expect("encode eurc");
+
+    let scheme = X402V2Scheme::new();
+    let c1 = scheme.parse_credential(&usdc_hdr).expect("usdc");
+    let c2 = scheme.parse_credential(&eurc_hdr).expect("eurc");
+    assert_ne!(
+        c1.replay_material, c2.replay_material,
+        "EIP-3009 replay key must include asset so distinct ERC-20 tokens do not collide"
+    );
+}
+
+#[test]
+fn r6_red_evaluate_outbound_rejects_non_canonical_max_session_spend() {
+    for bad in ["+100000", "00100000", "0"] {
+        let policy = OutboundSettings {
+            max_amount_per_request: None,
+            max_session_spend: Some(bad.to_owned()),
+            allowed_networks: vec![BASE_SEPOLIA.to_owned()],
+            allowed_assets: vec![BASE_SEPOLIA_USDC.to_owned()],
+            allowed_schemes: vec!["exact".to_owned()],
+        };
+        let challenge = PaymentRequired {
+            x402_version: 2,
+            error: None,
+            resource: ResourceInfo {
+                url: "https://paid.example/tool".to_owned(),
+                description: None,
+                mime_type: None,
+                service_name: None,
+                tags: None,
+                icon_url: None,
+            },
+            accepts: vec![evm_offer("10000", None)],
+            extensions: None,
+        };
+        assert!(
+            matches!(
+                evaluate_outbound_challenge(&policy, &challenge, 0),
+                OutboundDecision::Deny(_)
+            ),
+            "non-canonical max_session_spend={bad:?} must fail closed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r6_red_malformed_payload_resource_returns_400_with_zero_facilitator_calls() {
+    let fac = MockFacilitator::new(FaultMode::Normal);
+    let verify_calls = Arc::clone(&fac.verify_calls);
+    let server = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        fac,
+        MemoryReplayStore::new(),
+    );
+    let sig = signed_header(
+        PAYER_A,
+        "0x09",
+        "0xsig9",
+        "10000",
+        Some("not-a-valid-http-url"),
+        None,
+    );
+    let resp = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: "/paid".to_owned(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig)],
+            },
+            |_| async { unreachable!("malformed resource must fail 400") },
+        )
+        .await;
+    assert_eq!(resp.status, 400);
+    assert_eq!(verify_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn r6_red_validate_requirements_rejects_control_chars_and_unknown_transfer_method() {
+    let mut bad_asset = evm_offer("10000", None);
+    bad_asset.asset = "0x036CbD53842c5426634e7929541eC2318f3dCF7e\r\nX-Inject: 1".to_owned();
+    assert!(wire::validate_requirements(&bad_asset).is_err());
+
+    let mut bad_payto = evm_offer("10000", None);
+    bad_payto.pay_to = "0x209693Bc6afc0C5328bA36FaF03C514EF312287C bad".to_owned();
+    assert!(wire::validate_requirements(&bad_payto).is_err());
+
+    let mut bad_method = evm_offer("10000", None);
+    bad_method.extra.as_mut().expect("extra").insert(
+        "assetTransferMethod".to_owned(),
+        Value::String("unknown-method".to_owned()),
+    );
+    assert!(wire::validate_requirements(&bad_method).is_err());
+}
+
+#[test]
+fn r6_red_canonicalize_path_normalizes_backslashes() {
+    use busbar_auth_x402::resource::canonicalize_path;
+
+    assert_eq!(canonicalize_path("/\\paid"), "/paid");
+    assert_eq!(canonicalize_path("/public\\..\\paid"), "/paid");
+    assert_eq!(canonicalize_path("/%5cpaid"), "/paid");
+}
+
+#[tokio::test]
+async fn r6_red_challenge_url_fallback_matches_verification_on_long_subpath() {
+    let server = ResourceServer::new_x402(
+        settings_with_routes(default_routes()),
+        MockFacilitator::new(FaultMode::Normal),
+        MemoryReplayStore::new(),
+    );
+    let long_path = format!("/paid/{}", "a".repeat(2_060));
+    let unpaid = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: long_path.clone(),
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![],
+            },
+            |_| async { unreachable!("unpaid") },
+        )
+        .await;
+    assert_eq!(unpaid.status, 402);
+    let ch_hdr = unpaid
+        .header(HEADER_PAYMENT_REQUIRED)
+        .expect("PAYMENT-REQUIRED");
+    let ch_bytes = codec::base64_decode(ch_hdr.as_bytes()).expect("decode challenge");
+    let ch: PaymentRequired = json::parse(&ch_bytes).expect("parse challenge");
+
+    // Compliant client echoes PAYMENT-REQUIRED.resource.url verbatim.
+    let sig = signed_header(
+        PAYER_A,
+        "0x0a",
+        "0xsig0a",
+        "10000",
+        Some(&ch.resource.url),
+        None,
+    );
+    let paid = server
+        .handle(
+            &HttpRequest {
+                method: "GET".to_owned(),
+                path: long_path,
+                authority: "127.0.0.1:4020".to_owned(),
+                headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), sig)],
+            },
+            |_| async {
+                HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: b"ok".to_vec(),
+                }
+            },
+        )
+        .await;
+    assert_eq!(
+        paid.status, 200,
+        "echoing PAYMENT-REQUIRED.resource.url must succeed rather than loop in 402"
+    );
+}
+
+#[tokio::test]
+async fn r6_red_payer_validation_rejects_oversized_and_anonymous_and_invalid_solana_payer() {
+    struct BadPayerFac {
+        payer: String,
+    }
+
+    impl FacilitatorClient for BadPayerFac {
+        async fn verify(
+            &self,
+            _req: FacilitatorRequest,
+        ) -> Result<VerifyResponse, FacilitatorError> {
+            Ok(VerifyResponse {
+                is_valid: true,
+                invalid_reason: None,
+                invalid_message: None,
+                payer: Some(self.payer.clone()),
+                extensions: None,
+                extra: None,
+            })
+        }
+
+        async fn settle(
+            &self,
+            req: FacilitatorRequest,
+        ) -> Result<SettleResponse, FacilitatorError> {
+            Ok(SettleResponse {
+                success: true,
+                error_reason: None,
+                error_message: None,
+                payer: Some(self.payer.clone()),
+                transaction: TX_HASH.to_owned(),
+                network: req.payment_requirements.network,
+                amount: Some("10000".to_owned()),
+                extensions: None,
+            })
+        }
+    }
+
+    let svm_network = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+    let svm_fp = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+    let wsol_mint = "So11111111111111111111111111111111111111112";
+    let mut svm_extra = json::Map::new();
+    svm_extra.insert("feePayer".to_owned(), Value::String(svm_fp.to_owned()));
+    let svm_offer = PaymentRequirements {
+        scheme: "exact".to_owned(),
+        network: svm_network.to_owned(),
+        amount: "10000".to_owned(),
+        asset: wsol_mint.to_owned(),
+        pay_to: svm_fp.to_owned(),
+        max_timeout_seconds: 60,
+        extra: Some(svm_extra),
+    };
+    let svm_route = RoutePolicy {
+        path_prefix: "/svm".to_owned(),
+        methods: vec!["GET".to_owned()],
+        resource: ResourceInfo {
+            url: "http://127.0.0.1:4020/svm".to_owned(),
+            description: None,
+            mime_type: None,
+            service_name: None,
+            tags: None,
+            icon_url: None,
+        },
+        accepts: vec![svm_offer.clone()],
+    };
+    let mut raw_tx = vec![1u8];
+    raw_tx.extend_from_slice(&[0x00; 64]);
+    raw_tx.extend_from_slice(&[1, 0, 1, 2]);
+    raw_tx.extend_from_slice(&[0x11; 32]);
+    raw_tx.extend_from_slice(&[0x22; 32]);
+    raw_tx.extend_from_slice(&[0x33; 32]);
+    raw_tx.extend_from_slice(&[1, 1, 1, 0, 4, 1, 2, 3, 4]);
+    let mut payload_map = json::Map::new();
+    payload_map.insert(
+        "transaction".to_owned(),
+        Value::String(codec::base64_encode(&raw_tx)),
+    );
+    let svm_sig = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: svm_offer,
+        payload: payload_map,
+        extensions: None,
+    })
+    .expect("encode svm");
+
+    for bad_payer in [
+        "anonymous-payer".to_owned(),
+        "not-a-solana-pubkey".to_owned(),
+        "A".repeat(200),
+    ] {
+        let srv = ResourceServer::new_x402(
+            settings_with_routes(vec![svm_route.clone()]),
+            BadPayerFac { payer: bad_payer },
+            MemoryReplayStore::new(),
+        );
+        let resp = srv
+            .handle(
+                &HttpRequest {
+                    method: "GET".to_owned(),
+                    path: "/svm".to_owned(),
+                    authority: "127.0.0.1:4020".to_owned(),
+                    headers: vec![(HEADER_PAYMENT_SIGNATURE.to_owned(), svm_sig.clone())],
+                },
+                |_| async { unreachable!("invalid solana payer must be rejected before handler") },
+            )
+            .await;
+        assert_eq!(resp.status, 402);
+    }
+}
+
+#[test]
+fn r6_red_memory_replay_store_caps_total_key_bytes() {
+    use busbar_auth_x402::resource::{ReplayClaimError, ReplayStore};
+
+    let store = MemoryReplayStore::with_limits(300, 100_000);
+    // Insert 4 KiB keys until the 16 MiB key-byte budget is exhausted (< 100_000 entries).
+    let mut hit_unavailable = false;
+    for i in 0..5_000usize {
+        let key = format!("k:{i:06}:{}", "x".repeat(4_096));
+        match store.claim_pair_checked(&key, None) {
+            Ok(()) => {}
+            Err(ReplayClaimError::Unavailable(_)) => {
+                hit_unavailable = true;
+                break;
+            }
+            Err(ReplayClaimError::Conflict(_)) => panic!("unique key must not conflict"),
+        }
+    }
+    assert!(
+        hit_unavailable,
+        "MemoryReplayStore must fail closed with Unavailable when key-byte budget is exceeded"
+    );
+}
