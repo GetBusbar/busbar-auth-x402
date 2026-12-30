@@ -1914,6 +1914,76 @@ async fn refresh_failure_paths_check_endpoints_paid_head_and_outbound_permit2_ca
     let mut drv_p2 = Driver::new(&needs_p2, make_caller(21));
     let p2_ans = proxy.outbound(&mut drv_p2, p2_buf).await.expect("outbound");
     assert_eq!(p2_ans.answer().status, Status::REFUSED);
+    let (_, p2_fail) = p2_ans.answer().fail().expect("refusal message");
+    assert!(
+        p2_fail.contains("max_amount_per_request") || p2_fail.contains("exceeds"),
+        "Permit2 cap refusal must cite spend limit, got {p2_fail}"
+    );
+
+    // Approved Permit2 outbound payment within per-request cap succeeds.
+    let mut p2_ok_extra = json::Map::new();
+    p2_ok_extra.insert(
+        "assetTransferMethod".to_owned(),
+        Value::String("permit2".to_owned()),
+    );
+    let mut p2_ok_map = json::Map::new();
+    p2_ok_map.insert(
+        "signature".to_owned(),
+        Value::String("0xdeadbeef".to_owned()),
+    );
+    p2_ok_map.insert(
+        "permit2Authorization".to_owned(),
+        json::json!({
+            "from": PAYER,
+            "nonce": "8",
+            "permitted": { "token": BASE_SEPOLIA_USDC, "amount": "15000" },
+            "spender": PAY_TO,
+            "deadline": "1900000000",
+            "witness": { "to": PAY_TO }
+        }),
+    );
+    let p2_ok_hdr = wire::encode_base64_json(&PaymentPayload {
+        x402_version: X402_VERSION,
+        resource: None,
+        accepted: PaymentRequirements {
+            scheme: "exact".to_owned(),
+            network: BASE_SEPOLIA.to_owned(),
+            amount: "10000".to_owned(),
+            asset: BASE_SEPOLIA_USDC.to_owned(),
+            pay_to: PAY_TO.to_owned(),
+            max_timeout_seconds: 60,
+            extra: Some(p2_ok_extra),
+        },
+        payload: p2_ok_map,
+        extensions: None,
+    })
+    .expect("encode");
+    let p2_ok_pair = [Pair {
+        name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+        value: busbar_plugin_sdk::types::Bytes::new(p2_ok_hdr.as_bytes()),
+    }];
+    let p2_ok_out = acodec::UpstreamIn {
+        method: "POST",
+        url: "https://upstream.example/paid",
+        headers: acodec::Head::Pairs(&p2_ok_pair),
+        body_sha256: None,
+        caller_cred: &[],
+        scope: None,
+        caller_grant: None,
+        min_valid_s: 0,
+        framed: false,
+        challenge_status: None,
+        challenge_headers: &[],
+    };
+    let mut p2_ok_buf = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_outbound(&mut p2_ok_buf, &p2_ok_out).expect("encode");
+    let needs_p2_ok = FakeNeeds::new(FetchScenario::VerifyOk);
+    let mut drv_p2_ok = Driver::new(&needs_p2_ok, make_caller(22));
+    let p2_ok_ans = proxy
+        .outbound(&mut drv_p2_ok, p2_ok_buf)
+        .await
+        .expect("outbound");
+    assert_eq!(p2_ok_ans.answer().status, Status::OK);
 }
 
 #[tokio::test]
@@ -2261,4 +2331,135 @@ async fn r4_test6_verify_io_solana_preserves_base58_payer_case() {
         }
         other => panic!("expected Identity, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn r6_cov_verify_io_canonicalization_not_mine_and_outbound_guards() {
+    // 1. Missing PAYMENT-SIGNATURE on protected route returns NOT_MINE; canonicalized paths match.
+    let proxy = open_proxy(valid_config_json(None), 40);
+    let empty_hdrs: [Pair<'_>; 0] = [];
+    let unpaid_in = acodec::AuthIn {
+        method: "GET",
+        path: "/paid",
+        query: "",
+        authority: "api.example",
+        headers: &empty_hdrs,
+        peer: "127.0.0.1",
+        tls_peer_cert: &[],
+        body: &[],
+        now_s: 1_800_000_000,
+    };
+    let mut u_buf = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_verify_io(&mut u_buf, &unpaid_in, None).expect("encode");
+    let needs_u = FakeNeeds::new(FetchScenario::VerifyOk);
+    let mut drv_u = Driver::new(&needs_u, make_caller(40));
+    let u_ans = proxy.verify_io(&mut drv_u, u_buf).await.expect("verify_io");
+    assert_eq!(u_ans.answer().status, Status::REFUSED);
+    assert_eq!(u_ans.answer().fail().map(|(c, _)| c), Some(auth::NOT_MINE));
+    assert_eq!(needs_u.fetches.load(Ordering::SeqCst), 0);
+
+    // Non-canonical path spellings (/PAID, /x/../paid, /%5cpaid) must still trigger verification.
+    for (idx, path) in ["/PAID", "/x/../paid", "/%5cpaid"].into_iter().enumerate() {
+        let sig = signed_payment_header_with("10000", "10000", &format!("0xcan{idx}"), PAYER, None);
+        let hdr = [Pair {
+            name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+            value: busbar_plugin_sdk::types::Bytes::new(sig.as_bytes()),
+        }];
+        let auth_in = acodec::AuthIn {
+            method: "GET",
+            path,
+            query: "",
+            authority: "api.example",
+            headers: &hdr,
+            peer: "127.0.0.1",
+            tls_peer_cert: &[],
+            body: &[],
+            now_s: 1_800_000_000,
+        };
+        let mut buf = BufQueues::global().acquire(OUT_MAX);
+        acodec::encode_verify_io(&mut buf, &auth_in, None).expect("encode");
+        let needs = FakeNeeds::new(FetchScenario::VerifyOk);
+        let mut drv = Driver::new(&needs, make_caller(41 + idx as u32));
+        let ans = proxy.verify_io(&mut drv, buf).await.expect("verify_io");
+        assert_eq!(
+            ans.answer().status,
+            Status::OK,
+            "canonicalized path {path} must verify and succeed"
+        );
+        assert_eq!(needs.fetches.load(Ordering::SeqCst), 2);
+    }
+
+    // 2. Outbound without outbound config fails closed; missing/duplicate headers fail closed.
+    let no_out_cfg = json::to_vec(&json::json!({
+        "facilitator_url": "https://facilitator.example"
+    }))
+    .expect("cfg");
+    let no_out_proxy = open_proxy(no_out_cfg, 45);
+    let sig_out = signed_payment_header_with("10000", "10000", "0xoutguard1", PAYER, None);
+    let one_hdr = [Pair {
+        name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+        value: busbar_plugin_sdk::types::Bytes::new(sig_out.as_bytes()),
+    }];
+    let out_in_none = acodec::UpstreamIn {
+        method: "POST",
+        url: "https://upstream.example/paid",
+        headers: acodec::Head::Pairs(&one_hdr),
+        body_sha256: None,
+        caller_cred: &[],
+        scope: None,
+        caller_grant: None,
+        min_valid_s: 0,
+        framed: false,
+        challenge_status: None,
+        challenge_headers: &[],
+    };
+    let mut o_buf = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_outbound(&mut o_buf, &out_in_none).expect("encode");
+    let needs_o = FakeNeeds::new(FetchScenario::VerifyOk);
+    let mut drv_o = Driver::new(&needs_o, make_caller(45));
+    let o_ans = no_out_proxy
+        .outbound(&mut drv_o, o_buf)
+        .await
+        .expect("outbound");
+    assert_eq!(o_ans.answer().status, Status::REFUSED);
+
+    // Duplicate PAYMENT-SIGNATURE headers on outbound must be refused.
+    let dup_hdrs = [
+        Pair {
+            name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+            value: busbar_plugin_sdk::types::Bytes::new(sig_out.as_bytes()),
+        },
+        Pair {
+            name: Str::new(HEADER_PAYMENT_SIGNATURE_LOWER),
+            value: busbar_plugin_sdk::types::Bytes::new(sig_out.as_bytes()),
+        },
+    ];
+    let dup_in = acodec::UpstreamIn {
+        headers: acodec::Head::Pairs(&dup_hdrs),
+        ..out_in_none
+    };
+    let mut dup_buf = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_outbound(&mut dup_buf, &dup_in).expect("encode");
+    let needs_dup = FakeNeeds::new(FetchScenario::VerifyOk);
+    let mut drv_dup = Driver::new(&needs_dup, make_caller(46));
+    let dup_ans = proxy
+        .outbound(&mut drv_dup, dup_buf)
+        .await
+        .expect("outbound");
+    assert_eq!(dup_ans.answer().status, Status::REFUSED);
+
+    // Missing PAYMENT-SIGNATURE header on outbound must be refused.
+    let miss_in = acodec::UpstreamIn {
+        headers: acodec::Head::Pairs(&empty_hdrs),
+        ..out_in_none
+    };
+    let mut miss_buf = BufQueues::global().acquire(OUT_MAX);
+    acodec::encode_outbound(&mut miss_buf, &miss_in).expect("encode");
+    let needs_miss = FakeNeeds::new(FetchScenario::VerifyOk);
+    let mut drv_miss = Driver::new(&needs_miss, make_caller(47));
+    let miss_ans = proxy
+        .outbound(&mut drv_miss, miss_buf)
+        .await
+        .expect("outbound");
+    assert_eq!(miss_ans.answer().status, Status::REFUSED);
 }

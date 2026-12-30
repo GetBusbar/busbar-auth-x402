@@ -91,6 +91,7 @@ impl HttpFacilitator {
                 .method(Method::POST)
                 .uri(path)
                 .header("host", authority)
+                .header("connection", "close")
                 .header("content-type", "application/json")
                 .header("accept", "application/json")
                 .body(Full::new(Bytes::from(body)))
@@ -299,7 +300,9 @@ async fn run_mock_facilitator(listener: TcpListener) {
             });
             let _ = tokio::time::timeout(
                 CONN_TIMEOUT,
-                http1::Builder::new().serve_connection(TokioIo(stream), svc),
+                http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo(stream), svc),
             )
             .await;
         });
@@ -480,7 +483,9 @@ async fn main() {
             });
             let _ = tokio::time::timeout(
                 CONN_TIMEOUT,
-                http1::Builder::new().serve_connection(TokioIo(stream), svc),
+                http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo(stream), svc),
             )
             .await;
         });

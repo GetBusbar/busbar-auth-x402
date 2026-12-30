@@ -188,7 +188,10 @@ pub trait PaymentScheme: Send + Sync {
         cred: &ParsedCredential,
         matched: &MatchedRequirement,
     ) -> Result<FacilitatorRequest, SchemeError> {
-        if let Ok(payment_payload) = json::parse::<PaymentPayload>(&cred.raw_json) {
+        if let Ok(payment_payload) = json::parse::<PaymentPayload>(&cred.raw_json)
+            && payment_payload.x402_version == X402_VERSION
+            && payment_payload.accepted == matched.requirement
+        {
             return Ok(FacilitatorRequest {
                 x402_version: X402_VERSION,
                 payment_payload,

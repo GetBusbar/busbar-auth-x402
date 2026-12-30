@@ -39,6 +39,9 @@ pub const DEFAULT_REPLAY_TTL_S: u64 = 300;
 pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 100_000;
 const MAX_SINGLE_RECEIPT_BYTES: usize = 8 * 1024;
 const DEFAULT_MAX_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_KEY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FACILITATOR_REASON_BYTES: usize = 128;
+const MAX_PAYER_BYTES: usize = 128;
 const PURGE_BUDGET: usize = 64;
 const MAX_RECEIPT_PURGE_SCAN: usize = 256;
 
@@ -239,6 +242,7 @@ pub struct MemoryReplayStore {
     ttl: Duration,
     max_entries: usize,
     max_receipt_bytes: usize,
+    max_key_bytes: usize,
     state: Mutex<MemoryReplayState>,
 }
 
@@ -264,6 +268,7 @@ struct MemoryReplayState {
     entries: BTreeMap<Arc<str>, ReplayEntry>,
     expiry: BTreeSet<(Instant, Arc<str>)>,
     total_receipt_bytes: usize,
+    total_key_bytes: usize,
 }
 
 impl Default for MemoryReplayStore {
@@ -297,6 +302,7 @@ impl MemoryReplayStore {
             ttl: Duration::from_secs(clamped_s),
             max_entries,
             max_receipt_bytes,
+            max_key_bytes: DEFAULT_MAX_KEY_BYTES,
             state: Mutex::new(MemoryReplayState::default()),
         }
     }
@@ -308,6 +314,7 @@ impl MemoryReplayStore {
         budget: usize,
         needed_entries: usize,
         needed_receipt_bytes: usize,
+        needed_key_bytes: usize,
     ) {
         let mut inspected = 0usize;
         while let Some((exp, _)) = state.expiry.first() {
@@ -322,7 +329,9 @@ impl MemoryReplayStore {
                     .total_receipt_bytes
                     .saturating_add(needed_receipt_bytes)
                     > self.max_receipt_bytes;
-            if inspected >= budget && !need_entry_room && !need_receipt_room {
+            let need_key_room = needed_key_bytes > 0
+                && state.total_key_bytes.saturating_add(needed_key_bytes) > self.max_key_bytes;
+            if inspected >= budget && !need_entry_room && !need_receipt_room && !need_key_room {
                 break;
             }
             let Some((_, key)) = state.expiry.pop_first() else {
@@ -337,6 +346,7 @@ impl MemoryReplayStore {
                 };
                 if should_remove {
                     let removed = occ.remove();
+                    state.total_key_bytes = state.total_key_bytes.saturating_sub(removed.key.len());
                     release_entry_receipt(&mut state.total_receipt_bytes, &removed.status);
                 }
             }
@@ -361,11 +371,14 @@ impl MemoryReplayStore {
             state.expiry.insert((expires_at, key_arc));
             return;
         }
-        self.purge_expired_bounded(state, now, PURGE_BUDGET, 1, 0);
-        if state.entries.len() >= self.max_entries {
+        self.purge_expired_bounded(state, now, PURGE_BUDGET, 1, 0, key.len());
+        if state.entries.len() >= self.max_entries
+            || state.total_key_bytes.saturating_add(key.len()) > self.max_key_bytes
+        {
             return;
         }
         let key_arc: Arc<str> = Arc::from(key);
+        state.total_key_bytes = state.total_key_bytes.saturating_add(key_arc.len());
         state.expiry.insert((expires_at, Arc::clone(&key_arc)));
         state.entries.insert(
             Arc::clone(&key_arc),
@@ -411,6 +424,7 @@ fn evict_if_expired(state: &mut MemoryReplayState, key: &str, now: Instant) {
     if let Some(exp) = expired_at
         && let Some(removed) = state.entries.remove(key)
     {
+        state.total_key_bytes = state.total_key_bytes.saturating_sub(removed.key.len());
         state.expiry.remove(&(exp, removed.key));
         release_entry_receipt(&mut state.total_receipt_bytes, &removed.status);
     }
@@ -438,7 +452,7 @@ impl ReplayStore for MemoryReplayStore {
         };
         let state = &mut *guard;
         let now = Instant::now();
-        self.purge_expired_bounded(state, now, PURGE_BUDGET, 0, 0);
+        self.purge_expired_bounded(state, now, PURGE_BUDGET, 0, 0, 0);
         evict_if_expired(state, primary, now);
         if state.entries.contains_key(primary) {
             return Err(ReplayClaimError::Conflict(
@@ -455,15 +469,23 @@ impl ReplayStore for MemoryReplayStore {
             }
         }
         let needed = if sec_distinct.is_some() { 2 } else { 1 };
-        if state.entries.len().saturating_add(needed) > self.max_entries {
-            self.purge_expired_bounded(state, now, 0, needed, 0);
+        let needed_key_bytes = primary
+            .len()
+            .saturating_add(sec_distinct.map_or(0, str::len));
+        if state.entries.len().saturating_add(needed) > self.max_entries
+            || state.total_key_bytes.saturating_add(needed_key_bytes) > self.max_key_bytes
+        {
+            self.purge_expired_bounded(state, now, 0, needed, 0, needed_key_bytes);
         }
-        if state.entries.len().saturating_add(needed) > self.max_entries {
+        if state.entries.len().saturating_add(needed) > self.max_entries
+            || state.total_key_bytes.saturating_add(needed_key_bytes) > self.max_key_bytes
+        {
             return Err(ReplayClaimError::Unavailable(
                 "replay store capacity exceeded",
             ));
         }
         let p_arc: Arc<str> = Arc::from(primary);
+        state.total_key_bytes = state.total_key_bytes.saturating_add(p_arc.len());
         state.entries.insert(
             Arc::clone(&p_arc),
             ReplayEntry {
@@ -473,6 +495,7 @@ impl ReplayStore for MemoryReplayStore {
         );
         if let Some(sec) = sec_distinct {
             let s_arc: Arc<str> = Arc::from(sec);
+            state.total_key_bytes = state.total_key_bytes.saturating_add(s_arc.len());
             state.entries.insert(
                 Arc::clone(&s_arc),
                 ReplayEntry {
@@ -497,8 +520,9 @@ impl ReplayStore for MemoryReplayStore {
                 if matches!(
                     guard.entries.get(key).map(|e| &e.status),
                     Some(ReplayStatus::InFlight)
-                ) {
-                    guard.entries.remove(key);
+                ) && let Some(removed) = guard.entries.remove(key)
+                {
+                    guard.total_key_bytes = guard.total_key_bytes.saturating_sub(removed.key.len());
                 }
             }
         }
@@ -522,16 +546,25 @@ impl ReplayStore for MemoryReplayStore {
         if let Ok(mut guard) = self.state.lock() {
             let state = &mut *guard;
             let now = Instant::now();
-            self.purge_expired_bounded(state, now, PURGE_BUDGET, 0, 0);
+            self.purge_expired_bounded(state, now, PURGE_BUDGET, 0, 0, 0);
             let sec_distinct = secondary.filter(|&s| s != primary);
             let mut missing = usize::from(!state.entries.contains_key(primary));
+            let mut missing_key_bytes = if state.entries.contains_key(primary) {
+                0
+            } else {
+                primary.len()
+            };
             if let Some(sec) = sec_distinct
                 && !state.entries.contains_key(sec)
             {
                 missing += 1;
+                missing_key_bytes = missing_key_bytes.saturating_add(sec.len());
             }
-            if missing > 0 && state.entries.len().saturating_add(missing) > self.max_entries {
-                self.purge_expired_bounded(state, now, 0, missing, 0);
+            if (missing > 0 && state.entries.len().saturating_add(missing) > self.max_entries)
+                || (missing_key_bytes > 0
+                    && state.total_key_bytes.saturating_add(missing_key_bytes) > self.max_key_bytes)
+            {
+                self.purge_expired_bounded(state, now, 0, missing, 0, missing_key_bytes);
             }
             for key in [Some(primary), sec_distinct].into_iter().flatten() {
                 if let Some(entry) = state.entries.get_mut(key) {
@@ -554,21 +587,30 @@ impl ReplayStore for MemoryReplayStore {
                 }
             }
             let primary_exists = state.entries.contains_key(primary);
-            let will_insert_primary = primary_exists || state.entries.len() < self.max_entries;
+            let will_insert_primary = primary_exists
+                || (state.entries.len() < self.max_entries
+                    && state.total_key_bytes.saturating_add(primary.len()) <= self.max_key_bytes);
+            let extra_entries = usize::from(!primary_exists && will_insert_primary);
+            let extra_key_bytes = if !primary_exists && will_insert_primary {
+                primary.len()
+            } else {
+                0
+            };
             let will_insert_sec = sec_distinct.is_some_and(|sec| {
                 state.entries.contains_key(sec)
-                    || state
-                        .entries
-                        .len()
-                        .saturating_add(usize::from(!primary_exists && will_insert_primary))
-                        < self.max_entries
+                    || (state.entries.len().saturating_add(extra_entries) < self.max_entries
+                        && state
+                            .total_key_bytes
+                            .saturating_add(extra_key_bytes)
+                            .saturating_add(sec.len())
+                            <= self.max_key_bytes)
             });
             let needed_receipt = cached.as_ref().map_or(0, |(_, size)| *size);
             if (will_insert_primary || will_insert_sec)
                 && needed_receipt > 0
                 && state.total_receipt_bytes.saturating_add(needed_receipt) > self.max_receipt_bytes
             {
-                self.purge_expired_bounded(state, now, 0, 0, needed_receipt);
+                self.purge_expired_bounded(state, now, 0, 0, needed_receipt, 0);
             }
             // Bill the shared Arc<SettleResponse> at most once across primary and secondary keys.
             let admitted = if (will_insert_primary || will_insert_sec)
@@ -603,8 +645,11 @@ impl ReplayStore for MemoryReplayStore {
                         expires_at,
                     };
                     state.expiry.insert((expires_at, key_arc));
-                } else if state.entries.len() < self.max_entries {
+                } else if state.entries.len() < self.max_entries
+                    && state.total_key_bytes.saturating_add(key.len()) <= self.max_key_bytes
+                {
                     let key_arc: Arc<str> = Arc::from(key);
+                    state.total_key_bytes = state.total_key_bytes.saturating_add(key_arc.len());
                     state.expiry.insert((expires_at, Arc::clone(&key_arc)));
                     state.entries.insert(
                         Arc::clone(&key_arc),
@@ -740,14 +785,66 @@ pub(crate) fn non_empty_payer(payer: Option<&str>) -> Option<&str> {
 #[must_use]
 pub(crate) fn is_valid_payer(payer: &str) -> bool {
     !payer.is_empty()
+        && payer.len() <= MAX_PAYER_BYTES
+        && !payer.eq_ignore_ascii_case("anonymous-payer")
         && !payer
             .bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b':')
 }
 
 #[must_use]
+pub(crate) fn is_valid_payer_for_network(network: &str, payer: &str) -> bool {
+    if !is_valid_payer(payer) {
+        return false;
+    }
+    if network.starts_with("solana:") {
+        return wire::is_valid_solana_pubkey(payer);
+    }
+    true
+}
+
+#[must_use]
+pub(crate) fn sanitize_facilitator_reason<'a>(
+    raw: Option<&'a str>,
+    fallback: &'static str,
+) -> &'a str {
+    match raw {
+        Some(s)
+            if !s.is_empty()
+                && s.len() <= MAX_FACILITATOR_REASON_BYTES
+                && !s.trim().is_empty()
+                && s.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' ' | b'.')
+                }) =>
+        {
+            s
+        }
+        _ => fallback,
+    }
+}
+
+#[must_use]
 pub(crate) fn should_mark_pending(settle: &SettleResponse, reason: &str) -> bool {
     reason == ERR_SETTLEMENT_PENDING || settle.success || !settle.transaction.is_empty()
+}
+
+pub(crate) fn validate_verify_payer(
+    network: &str,
+    verify_payer: Option<&str>,
+    payer_hint: Option<&str>,
+) -> Result<(), &'static str> {
+    let Some(vp) = verify_payer else {
+        return Ok(());
+    };
+    if !is_valid_payer_for_network(network, vp) {
+        return Err("invalid facilitator payer");
+    }
+    if let Some(hint) = payer_hint
+        && !wire::addresses_equal(network, hint, vp)
+    {
+        return Err("verification payer mismatch");
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_settlement_payer(
@@ -759,7 +856,7 @@ pub(crate) fn validate_settlement_payer(
     let Some(sp) = settle_payer else {
         return Ok(());
     };
-    if !is_valid_payer(sp) {
+    if !is_valid_payer_for_network(network, sp) {
         return Err("invalid settlement payer");
     }
     if let Some(vp) = verify_payer
@@ -844,7 +941,7 @@ pub(crate) fn canonicalize_path_cow(raw: &str) -> Cow<'_, str> {
     }
     let decoded = percent_decode_ascii(path_only);
     let mut parts: Vec<&str> = Vec::new();
-    for seg in decoded.split('/') {
+    for seg in decoded.split(['/', '\\']) {
         if seg.is_empty() || seg == "." {
             continue;
         }
@@ -897,7 +994,7 @@ fn percent_decode_ascii(input: &str) -> Cow<'_, str> {
 }
 
 fn is_unreserved_or_slash(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/')
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b'\\')
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -987,9 +1084,14 @@ where
             return resp;
         }
 
-        // R16 / R16a: unpaid HEAD returns 402 + challenge header with empty body; paid HEAD never settles.
+        // R16 / R16a: unpaid HEAD returns 402 + challenge header with empty body (when GET or HEAD
+        // is allowed on the route); paid HEAD and HEAD on non-GET/HEAD routes return 405 and never settle.
         if is_head {
-            let mut resp = if raw_cred.is_some() {
+            let head_allowed = route
+                .methods
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD"));
+            let mut resp = if raw_cred.is_some() || !head_allowed {
                 let allow = route
                     .methods
                     .iter()
@@ -1143,33 +1245,19 @@ where
 
         if !verify_res.is_valid {
             guard.release();
-            let reason = verify_res
-                .invalid_reason
-                .as_deref()
-                .unwrap_or("payment verification failed");
+            let reason = sanitize_facilitator_reason(
+                verify_res.invalid_reason.as_deref(),
+                "payment verification failed",
+            );
             return self.challenge_402(ctx.canonical, ctx.route, Some(reason));
         }
 
         let verify_payer = non_empty_payer(verify_res.payer.as_deref());
-        if let Some(vp) = verify_payer {
-            if !is_valid_payer(vp) {
-                guard.release();
-                return self.challenge_402(
-                    ctx.canonical,
-                    ctx.route,
-                    Some("invalid facilitator payer"),
-                );
-            }
-            if let Some(hint) = ctx.payer_hint
-                && !wire::addresses_equal(&ctx.matched_req.network, hint, vp)
-            {
-                guard.release();
-                return self.challenge_402(
-                    ctx.canonical,
-                    ctx.route,
-                    Some("verification payer mismatch"),
-                );
-            }
+        if let Err(reason) =
+            validate_verify_payer(&ctx.matched_req.network, verify_payer, ctx.payer_hint)
+        {
+            guard.release();
+            return self.challenge_402(ctx.canonical, ctx.route, Some(reason));
         }
 
         // Execute protected resource handler ONLY after verify succeeds.
@@ -1254,7 +1342,23 @@ where
             return Err(self.challenge_402(ctx.canonical, ctx.route, Some(reason)));
         }
 
-        let receipt = self.scheme.build_receipt(&settle_res).ok();
+        let receipt = self
+            .scheme
+            .build_receipt(&settle_res)
+            .or_else(|_| {
+                let minimal = SettleResponse {
+                    success: settle_res.success,
+                    error_reason: None,
+                    error_message: None,
+                    payer: settle_res.payer.clone(),
+                    transaction: settle_res.transaction.clone(),
+                    network: settle_res.network.clone(),
+                    amount: settle_res.amount.clone(),
+                    extensions: None,
+                };
+                self.scheme.build_receipt(&minimal)
+            })
+            .ok();
         guard.commit(settle_res);
         Ok(receipt)
     }
@@ -1268,15 +1372,35 @@ where
         let reason = if err_msg == ERR_SETTLEMENT_PENDING {
             ERR_SETTLEMENT_PENDING
         } else if !settle.success {
-            settle.error_reason.as_deref().unwrap_or(err_msg)
+            sanitize_facilitator_reason(settle.error_reason.as_deref(), err_msg)
         } else {
             err_msg
         };
         let mut resp = self.challenge_402(ctx.canonical, ctx.route, Some(reason));
-        if !settle.success
-            && let Ok(receipt) = self.scheme.build_receipt(settle)
-        {
-            resp.set_header(receipt.name, receipt.value);
+        if !settle.success {
+            let safe_tx = if settle.transaction.len() <= 256
+                && !settle
+                    .transaction
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                settle.transaction.clone()
+            } else {
+                String::new()
+            };
+            let sanitized = SettleResponse {
+                success: false,
+                error_reason: Some(reason.to_owned()),
+                error_message: None,
+                payer: None,
+                transaction: safe_tx,
+                network: ctx.matched_req.network.clone(),
+                amount: None,
+                extensions: None,
+            };
+            if let Ok(receipt) = self.scheme.build_receipt(&sanitized) {
+                resp.set_header(receipt.name, receipt.value);
+            }
         }
         resp
     }
@@ -1368,6 +1492,10 @@ where
         let challenge = self
             .scheme
             .build_challenge(&resource_url, route, reason)
+            .or_else(|_| {
+                self.scheme
+                    .build_challenge(&resource_url, route, Some("payment required"))
+            })
             .or_else(|_| {
                 self.scheme
                     .build_challenge(&route.resource.url, route, Some("payment required"))
@@ -1500,7 +1628,12 @@ pub(crate) fn build_resource_url(canonical_path: &str, route: &RoutePolicy) -> S
     if authority.is_empty() || authority.contains('@') {
         return base.clone();
     }
-    format!("{scheme}{authority}{canonical_path}")
+    let candidate = format!("{scheme}{authority}{canonical_path}");
+    if candidate.len() <= 2048 && wire::validate_http_url(&candidate, true, true).is_ok() {
+        candidate
+    } else {
+        base.clone()
+    }
 }
 
 /// Decision produced by outbound spend governance over an upstream HTTP 402 challenge.
@@ -1531,7 +1664,13 @@ pub fn evaluate_outbound_challenge(
     }
 
     // Prefer `authorization` flow over pre-handler settlement flows per x402 v2 section 6.1.
-    let max_session_spend = policy.max_session_spend.as_deref().map(str::parse::<u128>);
+    let max_session_spend = policy.max_session_spend.as_deref().map(|raw| {
+        if wire::is_positive_atomic_amount(raw) {
+            raw.parse::<u128>().ok()
+        } else {
+            None
+        }
+    });
     let mut last_reason = "no upstream payment offer matched outbound policy";
     for pass in 0..2u8 {
         for offer in &challenge.accepts {
@@ -1549,9 +1688,9 @@ pub fn evaluate_outbound_challenge(
                 continue;
             }
             let session_cap = match max_session_spend {
-                Some(Ok(cap)) => Some(cap),
-                Some(Err(_)) => {
-                    last_reason = "outbound max_session_spend exceeds u128 budget meter";
+                Some(Some(cap)) => Some(cap),
+                Some(None) => {
+                    last_reason = "outbound max_session_spend is invalid or exceeds u128";
                     continue;
                 }
                 None => None,

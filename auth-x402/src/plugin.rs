@@ -24,8 +24,8 @@ use busbar_plugin_sdk::typed::{
 use crate::resource::{
     ClaimGuard, DEFAULT_MAX_REPLAY_ENTRIES, MemoryReplayStore, ReplayClaimError, ReplayStore,
     build_idempotency_key, build_replay_key, build_resource_url, canonicalize_path_cow,
-    check_outbound_policy, is_valid_payer, non_empty_payer, should_mark_pending,
-    validate_settle_response, validate_settlement_payer,
+    check_outbound_policy, non_empty_payer, should_mark_pending, validate_settle_response,
+    validate_settlement_payer, validate_verify_payer,
 };
 use crate::scheme::PaymentFlow;
 use crate::settings::{Settings, build_route_prefixes, match_precomputed_route};
@@ -341,21 +341,14 @@ impl Auth for X402Auth {
                 guard.release();
                 return Err(Deny::BadCredential.because("facilitator rejected payment"));
             }
-            if let Some(vp) = non_empty_payer(verify.payer.as_deref()) {
-                if !is_valid_payer(vp) {
-                    guard.release();
-                    return Err(Deny::BadCredential.because("invalid facilitator payer"));
-                }
-                if let Some(hint) = payer_hint.as_deref()
-                    && !wire::addresses_equal(&matched.requirement.network, hint, vp)
-                {
-                    guard.release();
-                    return Err(Deny::BadCredential.because("verification payer mismatch"));
-                }
-                verify.payer
-            } else {
-                None
+            let vp = non_empty_payer(verify.payer.as_deref());
+            if let Err(reason) =
+                validate_verify_payer(&matched.requirement.network, vp, payer_hint.as_deref())
+            {
+                guard.release();
+                return Err(Deny::BadCredential.because(reason));
             }
+            if vp.is_some() { verify.payer } else { None }
         } else {
             None
         };

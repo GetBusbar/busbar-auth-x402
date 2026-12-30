@@ -31,6 +31,9 @@ pub const HEADER_PAYMENT_SIGNATURE_LOWER: &str = "payment-signature";
 /// Maximum encoded byte length for `PAYMENT-REQUIRED` per x402 v2 HTTP transport spec (8,190 B).
 pub const MAX_PAYMENT_REQUIRED_HEADER_BYTES: usize = 8_190;
 
+/// Maximum encoded byte length for `PAYMENT-RESPONSE` receipt headers (8,190 B).
+pub const MAX_PAYMENT_RESPONSE_HEADER_BYTES: usize = MAX_PAYMENT_REQUIRED_HEADER_BYTES;
+
 /// Maximum accepted raw `PAYMENT-SIGNATURE` header byte length (64 KiB).
 pub const MAX_PAYMENT_SIGNATURE_HEADER_BYTES: usize = 65_536;
 
@@ -416,7 +419,7 @@ pub fn cmp_atomic_amount(lhs: &str, rhs: &str) -> core::cmp::Ordering {
 
 /// Decodes a Base58 string and returns whether it represents a 32-byte Solana public key.
 #[must_use]
-fn is_valid_solana_pubkey(s: &str) -> bool {
+pub(crate) fn is_valid_solana_pubkey(s: &str) -> bool {
     const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     if !(32..=44).contains(&s.len()) {
         return false;
@@ -494,8 +497,18 @@ pub fn validate_requirements(req: &PaymentRequirements) -> Result<(), &'static s
     {
         return Err("scheme must be 1..=64 bytes without whitespace or control chars");
     }
-    if req.asset.len() > 128 || req.pay_to.len() > 128 {
-        return Err("asset and payTo must be at most 128 bytes");
+    if req.asset.len() > 128
+        || req.pay_to.len() > 128
+        || req
+            .asset
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || req
+            .pay_to
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err("asset and payTo must be 1..=128 bytes without whitespace or control chars");
     }
     if !is_valid_caip2(&req.network) {
         return Err("network must be a valid CAIP-2 identifier");
@@ -516,6 +529,9 @@ pub fn validate_requirements(req: &PaymentRequirements) -> Result<(), &'static s
             .ok_or("extra.assetTransferMethod must be a non-empty string")?;
         if method.is_empty() {
             return Err("extra.assetTransferMethod must be a non-empty string");
+        }
+        if req.network.starts_with("eip155:") && !matches!(method, "eip3009" | "permit2") {
+            return Err("EVM extra.assetTransferMethod must be eip3009 or permit2");
         }
         transfer_method = Some(method);
     }

@@ -18,8 +18,8 @@ use crate::settings::RoutePolicy;
 use crate::wire::{
     self, FacilitatorRequest, HEADER_PAYMENT_REQUIRED, HEADER_PAYMENT_RESPONSE,
     HEADER_PAYMENT_SIGNATURE_LOWER, MAX_PAYMENT_REQUIRED_HEADER_BYTES,
-    MAX_PAYMENT_SIGNATURE_HEADER_BYTES, PaymentPayload, PaymentRequiredRef, PaymentRequirements,
-    ResourceInfoRef, SettleResponse, X402_VERSION,
+    MAX_PAYMENT_RESPONSE_HEADER_BYTES, MAX_PAYMENT_SIGNATURE_HEADER_BYTES, PaymentPayload,
+    PaymentRequiredRef, PaymentRequirements, ResourceInfoRef, SettleResponse, X402_VERSION,
 };
 
 /// Canonical adapter identifier for x402 v2.
@@ -163,6 +163,9 @@ fn validate_payload_envelope(payload: &PaymentPayload) -> Result<(), SchemeError
             "PaymentPayload.payload must be a non-empty object",
         ));
     }
+    if let Some(ref res) = payload.resource {
+        wire::validate_resource_info(res).map_err(SchemeError::MalformedCredential)?;
+    }
     wire::validate_requirements(&payload.accepted).map_err(SchemeError::MalformedCredential)?;
     Ok(())
 }
@@ -301,6 +304,11 @@ impl PaymentScheme for X402V2Scheme {
 
     fn build_receipt(&self, settlement: &SettleResponse) -> Result<ReceiptHeader, SchemeError> {
         let encoded = wire::encode_base64_json(settlement).map_err(SchemeError::Internal)?;
+        if encoded.len() > MAX_PAYMENT_RESPONSE_HEADER_BYTES {
+            return Err(SchemeError::Internal(
+                "PAYMENT-RESPONSE header exceeds 8,190 bytes",
+            ));
+        }
         Ok(ReceiptHeader {
             name: HEADER_PAYMENT_RESPONSE,
             value: encoded,
@@ -312,6 +320,7 @@ struct EvmPayloadDetails {
     from_lower: String,
     nonce_lower: String,
     signed_amount: String,
+    is_permit2: bool,
 }
 
 fn is_ascii_digits_nonempty(s: &str) -> bool {
@@ -480,6 +489,7 @@ fn parse_evm_payload(payload: &PaymentPayload) -> Result<EvmPayloadDetails, Sche
             from_lower: from.to_ascii_lowercase(),
             nonce_lower,
             signed_amount: val.to_owned(),
+            is_permit2: false,
         });
     }
 
@@ -572,6 +582,7 @@ fn parse_evm_payload(payload: &PaymentPayload) -> Result<EvmPayloadDetails, Sche
             from_lower: from.to_ascii_lowercase(),
             nonce_lower: nonce.to_owned(),
             signed_amount: amount.to_owned(),
+            is_permit2: true,
         });
     }
 
@@ -736,13 +747,26 @@ fn extract_replay_and_payer(
 ) -> Result<(Option<String>, String), SchemeError> {
     if payload.accepted.network.starts_with("eip155:") {
         let evm = parse_evm_payload(payload)?;
-        let material = format!(
-            "evm:n:{}:{}:{}:{}",
-            evm.from_lower.len(),
-            evm.from_lower,
-            evm.nonce_lower.len(),
-            evm.nonce_lower
-        );
+        let material = if evm.is_permit2 {
+            format!(
+                "evm:p2:{}:{}:{}:{}",
+                evm.from_lower.len(),
+                evm.from_lower,
+                evm.nonce_lower.len(),
+                evm.nonce_lower
+            )
+        } else {
+            let asset_lower = payload.accepted.asset.to_ascii_lowercase();
+            format!(
+                "evm:3009:{}:{}:{}:{}:{}:{}",
+                asset_lower.len(),
+                asset_lower,
+                evm.from_lower.len(),
+                evm.from_lower,
+                evm.nonce_lower.len(),
+                evm.nonce_lower
+            )
+        };
         return Ok((Some(evm.from_lower), material));
     }
 
