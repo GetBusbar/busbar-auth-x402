@@ -11,6 +11,11 @@ HTTP 402 payment protocol (**x402 v2**) auth plugin for Busbar (`module: x402`, 
 - **Pluggable scheme seam**: `scheme::PaymentScheme` and `scheme::SchemeRegistry` decouple gateway orchestration from x402 wire formats so adjacent HTTP 402 challenge protocols (such as RFC 7235 Machine Payments Protocol / MPP) can plug in cleanly.
 - **Outbound spend governance**: `M_OUTBOUND` (`D_OUTBOUND_STYLE("x402")`, `Style::PER_REQUEST`) enforces per-request caps and network/asset/scheme allowlists.
 
+## Workspace Crates
+
+- `auth-x402`: logic `rlib` implementing x402 v2 wire validation, facilitator orchestration, replay governance, and the pluggable scheme seam.
+- `auth-x402-plugin`: thin `cdylib` exporting `busbar_plugin` behind `--features dropped-in`.
+
 ## Architecture and Design
 
 See [docs/design/x402-plugin-architecture.md](docs/design/x402-plugin-architecture.md).
